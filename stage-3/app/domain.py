@@ -79,21 +79,19 @@ class Fleet:
     def advisory(self, aid):
         return {"advisory": dict(self.advisories[aid], advisory_id=aid, ranges=self.range_text[aid])}
 
+    def _planner_row(self, did, aid, start):
+        adv = self.advisories[aid]
+        pkg = identity(adv)
+        return dict(deployment_id=did, advisory_id=aid, opened_day=start,
+                    ecosystem=pkg[0], package=pkg[1], via=self.via[did][pkg],
+                    fix_by=start + grace(adv["severity"]))
+
     def _planner_rows(self, did):
-        """Materialize only when a live plan needs these rows. Replay reads
-        opening days directly and never constructs transient planner inputs.
-        """
+        """Rebuild missing rows lazily after a graph change or journal replay."""
         if did not in self.plan_rows:
             view = self.history.rows[did][-1]
-            rows = []
-            for aid in sorted(view.opened):
-                adv = self.advisories[aid]
-                pkg = identity(adv)
-                start = view.opened[aid]
-                rows.append(dict(deployment_id=did, advisory_id=aid, opened_day=start,
-                                 ecosystem=pkg[0], package=pkg[1], via=view.via[pkg],
-                                 fix_by=start + grace(adv["severity"])))
-            self.plan_rows[did] = rows
+            self.plan_rows[did] = [self._planner_row(did, aid, view.opened[aid])
+                                   for aid in sorted(view.opened)]
         return self.plan_rows[did]
 
     def exposures(self, team, did_filter, limit, cursor, ecosystem=None, day=None):
@@ -208,7 +206,7 @@ class Fleet:
         self.via[did] = roots(running, dep["requirements"])
         self.plan_rows.pop(did, None)
 
-    def _publish(self, body):
+    def _publish(self, body, replay):
         aid, pkg = body["advisory_id"], identity(body)
         eco, name = pkg
         if aid in self.advisories:
@@ -227,8 +225,15 @@ class Fleet:
         self.package_fixes.pop(pkg, None)
         for did, dep in self.deployments.items():
             if pkg in dep["packages"] and contains(ranges, dep["packages"][pkg]):
-                self.plan_rows.pop(did, None)
                 self.history.update(did, body["day"], self, [aid])
+                # An advisory opens just one row and leaves the graph intact.
+                # Keep a complete cache sorted without rebuilding unrelated rows.
+                if replay:
+                    self.plan_rows.pop(did, None)
+                elif did in self.plan_rows or len(self.history.rows[did][-1].opened) == 1:
+                    rows = self.plan_rows.setdefault(did, [])
+                    row = self._planner_row(did, aid, body["day"])
+                    insort(rows, row, key=lambda r: r["advisory_id"])
 
     def _rotate(self, body):
         caller = body.get("role", "team"), body.get("team_id")
@@ -401,7 +406,7 @@ class Fleet:
             self.deployments[did]["freezes"].append((body["from"], body["until"]))
             status, result = 201, {"freeze": body}
         elif action == "advisories":
-            self._publish(body)
+            self._publish(body, replay)
             status, result = 201, self.advisory(body["advisory_id"])
         elif action == "exploited":
             adv = self.advisories[target]
