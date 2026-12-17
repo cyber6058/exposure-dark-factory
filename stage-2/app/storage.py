@@ -24,15 +24,32 @@ def fingerprint(path, raw):
     return path, hashlib.sha256(raw).digest()
 
 
-class ScanSet:
-    """Immutable scan spelling and order, interned on first use in the journal."""
-    def __init__(self, index, packages):
+class ScanItem:
+    """An exact wire spelling. Absent ecosystem and explicit plain stay distinct."""
+    __slots__ = ("index", "pkg", "text", "version", "wire")
+
+    def __init__(self, index, item):
         self.index = index
-        self.texts = {identity(x): x["version"] for x in packages}
-        self.versions = {pkg: parse(pkg[0], v) for pkg, v in self.texts.items()}
-        self.sorted_json = encode([dict(ecosystem=e, package=p, version=v)
-                                   for (e, p), v in sorted(self.texts.items())])
-        self.digest = hashlib.sha256(encode(packages)).digest()
+        self.pkg = identity(item)
+        self.text = item["version"]
+        self.version = parse(self.pkg[0], self.text)
+        self.wire = encode(dict(item, ecosystem=self.pkg[0]))
+
+
+class ScanSet:
+    """Intern individual entries as well as complete ordered reports."""
+    __slots__ = ("index", "items", "texts", "versions")
+
+    def __init__(self, index, items):
+        self.index = index
+        self.items = items
+        self.texts = {item.pkg: item.text for item in items}
+        check(len(self.texts) == len(items))
+        self.versions = {item.pkg: item.version for item in items}
+
+    def packages_json(self):
+        ordered = sorted(self.items, key=lambda item: item.pkg)
+        return b"[" + b",".join(item.wire for item in ordered) + b"]"
 
 
 class SavedReply:
@@ -43,6 +60,8 @@ class SavedReply:
         self.cached = None
 
     def wire(self):
+        if self.cached is not None:
+            return self.cached
         with self.lock:
             if self.cached is None:
                 if self.scan is None:
@@ -53,7 +72,7 @@ class SavedReply:
                     # response. All other fields are fixed at the original scan.
                     marker = b'"packages":'
                     head, _, tail = self.raw.partition(marker)
-                    self.cached = head + marker + self.scan.sorted_json + tail[len(str(self.scan.index)):]
+                    self.cached = head + marker + self.scan.packages_json() + tail[len(str(self.scan.index)):]
             return self.cached
 
 
@@ -82,6 +101,8 @@ class Projection:
             self.fleet.callers.clear()
         self.keys = {}
         self.native = False
+        self.entries = []
+        self.entry_ids = {}
         self.scans = []
         self.scan_ids = {}
         # Compress incrementally so exporting never walks the full history.
@@ -97,12 +118,42 @@ class Projection:
         return dict(format=FORMAT, digest=hashlib.sha256(data).hexdigest(),
                     journal=base64.b64encode(data).decode("ascii"))
 
-    def intern(self, packages):
-        scan = ScanSet(len(self.scans), packages)
-        check(scan.digest not in self.scan_ids)
+    @staticmethod
+    def item_key(item):
+        return item.get("ecosystem"), item["package"], item["version"]
+
+    def intern(self, packages, restoring=False, old_format=False):
+        """First occurrence defines an entry. Later records may use its ordinal."""
+        items, packed = [], []
+        for value in packages:
+            if type(value) is int:
+                check(restoring and not old_format and value >= 0)
+                item = self.entries[value]
+            else:
+                if restoring:
+                    validation.fields(value, "package version", "ecosystem")
+                    eco, _ = validation.package(value)
+                    validation.version(eco, value["version"])
+                key = self.item_key(value)
+                item = self.entry_ids.get(key)
+                if item is None:
+                    item = ScanItem(len(self.entries), value)
+                    self.entry_ids[key] = item
+                    self.entries.append(item)
+                    packed.append(value)
+                else:
+                    check(not restoring or old_format)
+                    packed.append(item.index)
+            items.append(item)
+        items = tuple(items)
+        scan = self.scan_ids.get(items)
+        if scan is not None:
+            check(not restoring)
+            return scan, scan.index
+        scan = ScanSet(len(self.scans), items)
         self.scans.append(scan)
-        self.scan_ids[scan.digest] = scan
-        return scan
+        self.scan_ids[items] = scan
+        return scan, packed
 
     def remember(self, caller, key, request, status, response, compact_plan, scan):
         if compact_plan or (scan is not None and status == 200):
@@ -117,7 +168,7 @@ class Projection:
         legacy = len(header) == 4
         compact_scan = len(header) == 6
         if compact_scan:
-            check(header[-1] == "scan")
+            check(header[-1] in ("scan", "items"))
             role, key, path, status, team = header[:5]
         if legacy:
             check(not self.native)
@@ -132,16 +183,15 @@ class Projection:
         body = json.loads(raw)
         scan = None
         if compact_scan:
+            validation.fields(body, "day packages")
+            validation.integer(body["day"])
             packages = body["packages"]
             if type(packages) is list:
-                validation.mutation("scans", body)
-                scan = self.intern(packages)
+                scan, _ = self.intern(packages, restoring=True, old_format=header[-1] == "scan")
             else:
-                validation.fields(body, "day packages")
-                validation.integer(body["day"])
                 validation.integer(packages)
                 scan = self.scans[packages]
-            request = path, body["day"], scan.digest
+            request = path, body["day"], scan.index
         else:
             request = fingerprint(path, raw)
         if validate:
@@ -233,10 +283,13 @@ class Journal:
         state = self.state
         prior = state.keys.get((caller, key))
         scan = None
-        if action == "scans" and (not prior or len(prior[0]) == 3):
-            digest = hashlib.sha256(encode(body["packages"])).digest()
-            request = path, body["day"], digest
-        else:
+        if action == "scans" and prior and len(prior[0]) == 3:
+            items = tuple(state.entry_ids.get(state.item_key(x)) for x in body["packages"])
+            scan = state.scan_ids.get(items)
+            if scan is None:
+                conflict("idempotency_key_reuse")
+            request = path, body["day"], scan.index
+        elif action != "scans" or prior:
             raw = encode(body)
             request = fingerprint(path, raw)
         if prior is not None:
@@ -249,14 +302,11 @@ class Journal:
         try:
             role, team = caller
             if action == "scans":
-                scan = state.scan_ids.get(digest)
-                if scan is None:
-                    scan = state.intern(body["packages"])
-                    raw = encode(body)
-                else:
-                    raw = encode(dict(day=body["day"], packages=scan.index))
+                scan, packed = state.intern(body["packages"])
+                raw = encode(dict(day=body["day"], packages=packed))
+                request = path, body["day"], scan.index
             status, response = execute(state.fleet, action, target, body, team, scan=scan)
-            header = encode([role, key, path, status, team] + (["scan"] if scan else []))
+            header = encode([role, key, path, status, team] + (["items"] if scan else []))
             record = b"\t".join((header, raw, response))
             with self.db:
                 self.db.execute("INSERT INTO events(record) VALUES (?)", (record,))
