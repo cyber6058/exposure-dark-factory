@@ -146,21 +146,27 @@ class Fleet:
         cache_key = day, boundary
         if cache_key not in summaries:
             count = overdue = exploited = risk = 0
-            # Build risk factors once for the whole fleet. Each bit plane
-            # contains the advisories with that binary digit of severity set.
-            deadlines = defaultdict(int)
-            planes = [0] * 7  # severity is an integer from 0 through 100
+            # Group equal severities before computing deadlines and weights.
+            groups = defaultdict(int)
             active = 0
             for aid, bit in self.history.bits.items():
-                severity = self.history.severity(aid, day)
-                deadlines[grace(severity)] |= bit
+                groups[self.history.severity(aid, day)] |= bit
                 flag = self._flag(aid, boundary)
                 if flag is not None and flag <= day:
                     active |= bit
-                for i in range(severity.bit_length()):
-                    if severity & (1 << i):
-                        planes[i] |= bit
-            weights = [(1 << i, mask) for i, mask in enumerate(planes) if mask]
+            deadlines = defaultdict(int)
+            for severity, mask in groups.items():
+                deadlines[grace(severity)] |= mask
+            weights = groups.items()
+            if len(groups) > 7:
+                # Severity is 0..100. Its seven binary digits cap the number
+                # of weighted counts per deployment even for a diverse feed.
+                planes = [0] * 7
+                for severity, mask in groups.items():
+                    for i in range(severity.bit_length()):
+                        if severity & (1 << i):
+                            planes[i] |= mask
+                weights = [(1 << i, mask) for i, mask in enumerate(planes) if mask]
             for did in self.sorted_ids:
                 view = self.history.snapshot(did, day, boundary)
                 if not view.opened:

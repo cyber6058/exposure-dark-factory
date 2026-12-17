@@ -206,7 +206,9 @@ class History:
         continuous exposures may carry a corrected opening date past them.
         """
         rows = self.rows[did]
-        pos = bisect_right(rows, day, key=lambda row: row.day) - 1
+        pos = len(rows) - 1
+        if rows[pos].day > day:
+            pos = bisect_right(rows, day, key=lambda row: row.day) - 1
         old = rows[pos:]
         self.prior[did].append(Superseded(fleet.seq, fleet.day, day, old))
         # A report can be late for the fleet but still be the next event
