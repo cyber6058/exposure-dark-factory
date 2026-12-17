@@ -1,4 +1,4 @@
-"""Verify bit-for-bit PYTHONHASHSEED determinism across world_3 profiles."""
+"""Verify bit-for-bit PYTHONHASHSEED determinism across all 4 world_4 profiles."""
 from __future__ import annotations
 
 import hashlib
@@ -8,18 +8,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-STAGE3_DIR = Path(__file__).resolve().parent.parent
+STAGE4_DIR = Path(__file__).resolve().parent.parent
 
 
 def _run_child(profile: str) -> None:
-    sys.path.insert(0, str(STAGE3_DIR / "bench"))
-    sys.path.insert(0, str(STAGE3_DIR))
+    sys.path.insert(0, str(STAGE4_DIR / "bench"))
+    sys.path.insert(0, str(STAGE4_DIR))
     import benchmark as b  # noqa: E402
-    import world_3 as sim  # noqa: E402
+    import world_4 as sim  # noqa: E402
     from app import planner  # noqa: E402
 
     q = sim.make_quarter(1, profile=profile)
-    svc = b.InProcessServiceV3(planner.plan, check_guard=False)
+    svc = b.InProcessServiceV4(planner.plan, check_guard=False)
     plans = []
     orig = svc.post
 
@@ -40,7 +40,7 @@ def main() -> None:
         _run_child(sys.argv[2])
         return
 
-    for profile in ("standard", "shared", "staggered"):
+    for profile in ("standard", "shared", "staggered", "interrupted"):
         digests = []
         for seed in ("1", "42", "99999"):
             env = dict(os.environ, PYTHONHASHSEED=seed)
@@ -53,7 +53,10 @@ def main() -> None:
         vals = {v for _, v in digests}
         assert len(vals) == 1, f"Non-deterministic across PYTHONHASHSEED on {profile}: {digests}"
         loss, nbytes, sha = digests[0][1].split()
-        print(f"PASS PYTHONHASHSEED=1,42,99999 profile={profile:9s} loss={int(loss):>11,d} bytes={nbytes} sha256={sha[:16]}")
+        print(
+            f"PASS PYTHONHASHSEED=1,42,99999 profile={profile:11s} loss={int(loss):>11,d} "
+            f"bytes={nbytes} sha256={sha[:16]}"
+        )
 
 
 if __name__ == "__main__":

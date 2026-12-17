@@ -1,22 +1,19 @@
-"""Offline in-process benchmark harness for Stage 3 planner using world_3.py.
+"""Offline in-process benchmark harness for Stage 4 planner using unmodified world_4.World.
 
-Runs unmodified world_3.World quarters against an in-process adapter invoking
-stage-3/app/planner.py and stage-3/app/baseline_planner.py with the Planner
-Interface v3 contract:
-    plan(day, slots, deployments, releases, advisories, exposures)
+Runs unmodified world_4.World quarters against an in-process adapter invoking
+stage-4/app/planner.py and stage-4/app/baseline_planner.py with the Planner
+Interface v4 contract:
+    plan(day, slots, deployments, releases, advisories, exposures, outcomes)
         -> list[tuple[str, str, str, str]]
 
-No network calls; verifies all world_3.World invariants (including simultaneous
-requirement holding under Rule 3, replaced Rule 4 closing-set completeness,
-shared slots, freezes, yanks, and daily `via` exposure comparison) on every
-simulated day, and measures exact quarter loss + worst-case latency across
-standard, shared, and staggered profiles, max-volume largest(profile) quarters,
-alternate slot regimes, and synthetic stress snapshots.
+Verifies all world_4.World invariants (Rule 3, Rule 4 ignoring accepted exposures,
+via, accepted_until, amendments, withdrawals, late scans, failed upgrades, and
+interrupted teams) and measures quarter loss + worst-case latency across
+standard, shared, staggered, and interrupted profiles plus largest(profile).
 """
 from __future__ import annotations
 
 import argparse
-import bisect
 import concurrent.futures
 import importlib
 import os
@@ -29,12 +26,12 @@ from pathlib import Path
 from typing import Callable
 
 BENCH_DIR = Path(__file__).resolve().parent
-STAGE3_DIR = BENCH_DIR.parent
-RESULT_DIR = STAGE3_DIR.parent
+STAGE4_DIR = BENCH_DIR.parent
+RESULT_DIR = STAGE4_DIR.parent
 
 
 def _find_world_dir() -> Path:
-    env = os.environ.get("WORLD3_DIR") or os.environ.get("WORLD2_DIR") or os.environ.get("WORLD1_DIR")
+    env = os.environ.get("WORLD4_DIR") or os.environ.get("WORLD3_DIR")
     if env:
         return Path(env)
     candidates = [
@@ -43,18 +40,16 @@ def _find_world_dir() -> Path:
         Path(r"C:\Users\huang\project\dark-factory\starfield-buildathon-2026\challenges\exposure\test"),
     ]
     for path in candidates:
-        if (path / "world_3.py").is_file():
+        if (path / "world_4.py").is_file():
             return path
-    raise FileNotFoundError(
-        "Could not locate world_3.py; set WORLD3_DIR to challenges/exposure/test"
-    )
+    raise FileNotFoundError("Could not locate world_4.py; set WORLD4_DIR")
 
 
 WORLD_DIR = _find_world_dir()
 if str(WORLD_DIR) not in sys.path:
     sys.path.insert(0, str(WORLD_DIR))
-if str(STAGE3_DIR) not in sys.path:
-    sys.path.insert(0, str(STAGE3_DIR))
+if str(STAGE4_DIR) not in sys.path:
+    sys.path.insert(0, str(STAGE4_DIR))
 
 try:
     import httpx  # noqa: F401
@@ -65,51 +60,59 @@ except ModuleNotFoundError:
     _httpx.TimeoutException = Exception
     sys.modules["httpx"] = _httpx
 
-import world_3 as sim  # noqa: E402
-from app import baseline_planner, versions  # noqa: E402
+import world_4 as sim  # noqa: E402
+from app import baseline_planner, rules, versions  # noqa: E402
 
 
-class InProcessServiceV3:
-    """Minimal in-process Stage 3 service adapter for world_3.World."""
+class InProcessServiceV4:
+    """In-process Stage 4 service adapter matching world_4.World and v4 planner contract."""
 
-    def __init__(self, plan_fn: Callable, *, check_guard: bool = True, track_stats: bool = False):
+    def __init__(self, plan_fn: Callable, *, check_guard: bool = True):
         self.plan_fn = plan_fn
         self.check_guard = check_guard
-        self.track_stats = track_stats
         self.plan_times: list[float] = []
-        self.daily_stats: list[dict] = []
         self.guard_mismatches = 0
+        self.budget_hits = 0
         self.reset_state()
 
     def reset_state(self) -> None:
+        self.seq = 0
         self.highest_day = 0
         self.deployments: dict[str, dict] = {}
-        self.dep_pkg_texts: dict[str, dict[tuple[str, str], str]] = {}
         self.freezes: dict[str, list[tuple[int, int]]] = defaultdict(list)
         self.all_releases: dict[tuple[str, str], dict[tuple, str]] = defaultdict(dict)
         self.all_requires: dict[tuple[tuple[str, str], tuple], list] = {}
         self.yanked_keys: dict[tuple[str, str], set[tuple]] = defaultdict(set)
         self.active_releases: dict[tuple[str, str], list[tuple]] = {}
+
         self.advisories: dict[str, dict] = {}
+        self.adv_revisions: dict[str, list[tuple]] = {}
+        self.adv_withdrawn: dict[str, tuple[int, int]] = {}
         self.adv_by_pkg: dict[tuple[str, str], list[str]] = defaultdict(list)
-        self.open_exposures: dict[tuple[str, str], dict] = {}
+
+        self.scans: dict[str, list[tuple[int, int, dict]]] = defaultdict(list)
+        self.latest_scan_moment: dict[str, tuple[int, int]] = {}
+        self.ran_pkgs: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        self.live: dict[str, dict] = {}
+        self.acceptances: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+        self.plan_history: list[tuple[int, int, str, str, str, str, tuple, str]] = []
+
         self.plan_times.clear()
-        self.daily_stats.clear()
         self.guard_mismatches = 0
+        self.budget_hits = 0
 
     def reset(self, body: dict) -> None:
         self.reset_state()
         for d in body["deployments"]:
             did = d["deployment_id"]
             self.deployments[did] = {
+                "team_id": d["team_id"],
                 "criticality": d["criticality"],
                 "windows": list(d["windows"]),
                 "packages": {},
             }
-            self.dep_pkg_texts[did] = {}
 
-    def _compute_via(self, did: str) -> dict[tuple[str, str], list[str]]:
-        pkgs = self.deployments[did]["packages"]
+    def _compute_via(self, pkgs: dict[tuple[str, str], tuple]) -> dict[tuple[str, str], list[str]]:
         edges: dict[tuple[str, str], list[tuple[str, str]]] = {}
         required: set[tuple[str, str]] = set()
         for ep, vkey in pkgs.items():
@@ -129,58 +132,110 @@ class InProcessServiceV3:
                     stack.extend(edges[cur])
         return {ep: sorted(names) for ep, names in via.items()}
 
-    def _refresh_deployment_exposures(self, did: str, day: int) -> None:
-        pkgs = self.deployments[did]["packages"]
-        to_close = []
-        for (edid, aid) in self.open_exposures:
-            if edid != did:
-                continue
-            adv = self.advisories[aid]
-            ep = (adv["ecosystem"], adv["package"])
-            cur = pkgs.get(ep)
-            if cur is None or not baseline_planner.contains(adv["ranges"], cur):
-                to_close.append((edid, aid))
-        for k in to_close:
-            del self.open_exposures[k]
-        for ep, cur in pkgs.items():
-            for aid in self.adv_by_pkg.get(ep, ()):
-                adv = self.advisories[aid]
-                if baseline_planner.contains(adv["ranges"], cur):
-                    k = (did, aid)
-                    if k not in self.open_exposures:
-                        self.open_exposures[k] = {
-                            "deployment_id": did,
-                            "advisory_id": aid,
-                            "ecosystem": ep[0],
-                            "package": ep[1],
-                            "opened_day": day,
-                            "fix_by": sim.fix_by(day, adv["severity"]),
-                        }
+    def _covering(self, aid: str, at: tuple[int, int]):
+        if aid in self.adv_withdrawn and self.adv_withdrawn[aid] <= at:
+            return None
+        revs = self.adv_revisions.get(aid)
+        if not revs:
+            return None
+        best = None
+        for r in revs:
+            if (r[0], r[1]) <= at:
+                best = (r[2], r[3])
+            else:
+                break
+        return best
 
-    def _open_for_advisory(self, aid: str, day: int) -> None:
-        adv = self.advisories[aid]
-        ep = (adv["ecosystem"], adv["package"])
-        ranges = adv["ranges"]
-        due = sim.fix_by(day, adv["severity"])
-        for did, dep in self.deployments.items():
-            cur = dep["packages"].get(ep)
-            if cur is not None and baseline_planner.contains(ranges, cur):
-                k = (did, aid)
-                if k not in self.open_exposures:
-                    self.open_exposures[k] = {
-                        "deployment_id": did,
-                        "advisory_id": aid,
-                        "ecosystem": ep[0],
-                        "package": ep[1],
-                        "opened_day": day,
-                        "fix_by": due,
-                    }
+    def _moment(self, did: str, day: int, seq: int, running=None, aid: str | None = None) -> None:
+        live = self.live.setdefault(did, {"running": {}, "texts": {}, "held": {}, "via": {}})
+        if running is not None:
+            pkgs = {ep: kv[0] for ep, kv in running.items()}
+            texts = {ep: kv[1] for ep, kv in running.items()}
+            live["running"] = pkgs
+            live["texts"] = texts
+            live["via"] = self._compute_via(pkgs)
+            check = {a for ep in pkgs for a in self.adv_by_pkg.get(ep, ())}
+            check |= set(live["held"])
+        else:
+            check = {aid}
+        for changed in sorted(check):
+            adv = self.advisories[changed]
+            ep = (adv["ecosystem"], adv["package"])
+            vkey = live["running"].get(ep)
+            then = self._covering(changed, (day, seq))
+            rec = live["held"].get(changed)
+            if vkey is None or then is None or not baseline_planner.contains(then[0], vkey):
+                if rec is not None:
+                    del live["held"][changed]
+                continue
+            if rec is None:
+                live["held"][changed] = {
+                    "advisory_id": changed,
+                    "ep": ep,
+                    "opened_day": day,
+                    "version": live["texts"][ep],
+                    "via": live["via"][ep],
+                }
+            else:
+                rec["version"] = live["texts"][ep]
+                rec["via"] = live["via"][ep]
+
+    def _rebuild(self, did: str) -> None:
+        self.live.pop(did, None)
+        moments = [(d, s, run, None) for d, s, run in self.scans.get(did, ())]
+        for ep in self.ran_pkgs.get(did, ()):
+            for aid in self.adv_by_pkg.get(ep, ()):
+                for d, s, _, _ in self.adv_revisions[aid]:
+                    moments.append((d, s, None, aid))
+                if aid in self.adv_withdrawn:
+                    wd, ws = self.adv_withdrawn[aid]
+                    moments.append((wd, ws, None, aid))
+        moments.sort(key=lambda m: (m[0], m[1]))
+        for d, s, run, aid in moments:
+            if run is not None or did in self.live:
+                self._moment(did, d, s, run, aid)
+
+    def _until(self, did: str, aid: str, day: int) -> int | None:
+        return max(
+            (u for f, u in self.acceptances.get((did, aid), ()) if f <= day <= u),
+            default=None,
+        )
+
+    def _build_outcomes(self, day: int) -> list[dict]:
+        lo = day - 14
+        out = []
+        for pday, pseq, did, tid, eco, pkg, vkey, vtext in self.plan_history:
+            if pday < lo or pday >= day:
+                continue
+            ep = (eco, pkg)
+            confirmed = False
+            for sday, sseq, run in self.scans.get(did, ()):
+                if (sday, sseq) > (pday, pseq):
+                    kv = run.get(ep)
+                    if kv is not None and kv[0] >= vkey:
+                        confirmed = True
+                        break
+            out.append({
+                "day": pday,
+                "deployment_id": did,
+                "team_id": tid,
+                "ecosystem": eco,
+                "package": pkg,
+                "version": vtext,
+                "confirmed": confirmed,
+            })
+        return out
 
     def post(self, path: str, token: str, body: dict, key: str) -> tuple[int, dict]:
         del token, key
+        self.seq += 1
+        seq = self.seq
         day = body["day"]
         if day > self.highest_day:
             self.highest_day = day
+
+        if path == "/tokens":
+            return 200, {"token": {k: v for k, v in body.items() if k != "token"}}
 
         if path == "/releases":
             eco = body.get("ecosystem", "plain")
@@ -188,6 +243,7 @@ class InProcessServiceV3:
             ver_text = body["version"]
             vkey = versions.parse(eco, ver_text)
             ep = (eco, pkg)
+            reqs_in = body.get("requires", [])
             parsed_reqs = [
                 (
                     (eco, r["package"]),
@@ -196,48 +252,47 @@ class InProcessServiceV3:
                         None if r["range"]["fixed"] is None else versions.parse(eco, r["range"]["fixed"]),
                     ),
                 )
-                for r in body.get("requires", ())
+                for r in reqs_in
             ]
-            if vkey not in self.all_releases[ep]:
-                self.all_releases[ep][vkey] = ver_text
-                if parsed_reqs:
-                    self.all_requires[(ep, vkey)] = parsed_reqs
-                if vkey not in self.yanked_keys[ep]:
-                    lst = self.active_releases.setdefault(ep, [])
-                    bisect.insort(lst, (vkey, ver_text, parsed_reqs))
-            return 201, {
-                "release": {
-                    "ecosystem": eco,
-                    "package": pkg,
-                    "version": ver_text,
-                    "day": day,
-                    "requires": body.get("requires", []),
-                }
-            }
+            self.all_releases[ep][vkey] = ver_text
+            if parsed_reqs:
+                self.all_requires[(ep, vkey)] = parsed_reqs
+                for did, live in self.live.items():
+                    if live["running"].get(ep) == vkey:
+                        live["via"] = self._compute_via(live["running"])
+                        for rec in live["held"].values():
+                            rec["via"] = live["via"][rec["ep"]]
+            self.active_releases[ep] = sorted(
+                (vk, vt, self.all_requires.get((ep, vk), []))
+                for vk, vt in self.all_releases[ep].items()
+                if vk not in self.yanked_keys[ep]
+            )
+            return 201, {"release": {**body, "ecosystem": eco, "requires": reqs_in}}
 
         if path == "/yanks":
             eco = body.get("ecosystem", "plain")
             pkg = body["package"]
-            ver_text = body["version"]
-            vkey = versions.parse(eco, ver_text)
+            vkey = versions.parse(eco, body["version"])
             ep = (eco, pkg)
-            released_text = self.all_releases[ep][vkey]
             self.yanked_keys[ep].add(vkey)
-            if ep in self.active_releases:
-                self.active_releases[ep] = [r for r in self.active_releases[ep] if r[0] != vkey]
-            return 200, {"yank": {"ecosystem": eco, "package": pkg, "version": released_text, "day": day}}
+            self.active_releases[ep] = sorted(
+                (vk, vt, self.all_requires.get((ep, vk), []))
+                for vk, vt in self.all_releases[ep].items()
+                if vk not in self.yanked_keys[ep]
+            )
+            return 200, {"yank": {**body, "ecosystem": eco}}
 
         if path == "/freezes":
             did = body["deployment_id"]
             self.freezes[did].append((body["from"], body["until"]))
-            return 201, {
-                "freeze": {
-                    "deployment_id": did,
-                    "from": body["from"],
-                    "until": body["until"],
-                    "day": day,
-                }
-            }
+            return 201, {"freeze": body}
+
+        if path == "/acceptances":
+            did = body["deployment_id"]
+            aid = body["advisory_id"]
+            until = body["until"]
+            self.acceptances[(did, aid)].append((day, until))
+            return 201, {"acceptance": {"deployment_id": did, "advisory_id": aid, "from": day, "until": until}}
 
         if path == "/advisories":
             aid = body["advisory_id"]
@@ -259,116 +314,140 @@ class InProcessServiceV3:
                 "likelihood": body["likelihood"],
                 "published_day": day,
                 "exploited_day": None,
+                "amended_day": None,
+                "withdrawn_day": None,
             }
+            self.adv_revisions[aid] = [(day, seq, ranges, body["severity"])]
             self.adv_by_pkg[ep].append(aid)
-            self._open_for_advisory(aid, day)
-            return 201, {"advisory": {**body, "ecosystem": eco, "published_day": day, "exploited_day": None}}
+            for did, live in self.live.items():
+                if ep in live["running"]:
+                    self._moment(did, day, seq, None, aid)
+            return 201, {"advisory": {**body, "ecosystem": eco, "published_day": day, "exploited_day": None, "amended_day": None, "withdrawn_day": None}}
 
         if path.startswith("/advisories/") and path.endswith("/exploited"):
             aid = path.split("/")[2]
-            self.advisories[aid]["exploited_day"] = day
-            return 200, {"advisory": {"advisory_id": aid, "exploited_day": day}}
+            since = body.get("since", day)
+            self.advisories[aid]["exploited_day"] = since
+            return 200, {"advisory": {"advisory_id": aid, "exploited_day": since}}
 
-        if path.startswith("/deployments/") and path.endswith("/scans"):
-            did = path.split("/")[2]
-            new_pkgs = {}
-            new_texts = {}
-            for row in body["packages"]:
-                eco = row.get("ecosystem", "plain")
-                pkg = row["package"]
-                ver_text = row["version"]
-                ep = (eco, pkg)
-                new_pkgs[ep] = versions.parse(eco, ver_text)
-                new_texts[ep] = ver_text
-            self.deployments[did]["packages"] = new_pkgs
-            self.dep_pkg_texts[did] = new_texts
-            self._refresh_deployment_exposures(did, day)
-            return 200, {"deployment": {"deployment_id": did}}
+        if path.startswith("/advisories/") and path.endswith("/amendments"):
+            aid = path.split("/")[2]
+            adv = self.advisories[aid]
+            eco = adv["ecosystem"]
+            if "ranges" in body:
+                adv["ranges"] = [
+                    (
+                        None if r["introduced"] is None else versions.parse(eco, r["introduced"]),
+                        None if r["fixed"] is None else versions.parse(eco, r["fixed"]),
+                    )
+                    for r in body["ranges"]
+                ]
+            if "severity" in body:
+                adv["severity"] = body["severity"]
+            adv["amended_day"] = day
+            self.adv_revisions[aid].append((day, seq, adv["ranges"], adv["severity"]))
+            ep = (eco, adv["package"])
+            for did, live in self.live.items():
+                if ep in live["running"]:
+                    self._moment(did, day, seq, None, aid)
+            return 200, {"advisory": {"advisory_id": aid, "amended_day": day}}
+
+        if path.startswith("/advisories/") and path.endswith("/withdrawal"):
+            aid = path.split("/")[2]
+            adv = self.advisories[aid]
+            adv["withdrawn_day"] = day
+            self.adv_withdrawn[aid] = (day, seq)
+            ep = (adv["ecosystem"], adv["package"])
+            for did, live in self.live.items():
+                if ep in live["running"]:
+                    self._moment(did, day, seq, None, aid)
+            return 200, {"advisory": {"advisory_id": aid, "withdrawn_day": day}}
 
         if path.startswith("/deployments/") and path.endswith("/changes"):
             did = path.split("/")[2]
+            dep = self.deployments[did]
             if "criticality" in body:
-                self.deployments[did]["criticality"] = body["criticality"]
+                dep["criticality"] = body["criticality"]
             if "windows" in body:
-                self.deployments[did]["windows"] = list(body["windows"])
+                dep["windows"] = list(body["windows"])
             return 200, {"deployment": {"deployment_id": did}}
 
-        if path == "/tokens":
-            return 200, {"token": {"day": day}}
+        if path.startswith("/deployments/") and path.endswith("/scans"):
+            did = path.split("/")[2]
+            run = {}
+            for p in body["packages"]:
+                eco = p.get("ecosystem", "plain")
+                pkg = p["package"]
+                vt = p["version"]
+                run[(eco, pkg)] = (versions.parse(eco, vt), vt)
+            latest = self.latest_scan_moment.get(did, (-1, 0))
+            self.scans[did].append((day, seq, run))
+            self.ran_pkgs[did].update(run.keys())
+            if day < self.highest_day:
+                self._rebuild(did)
+            else:
+                self._moment(did, day, seq, run, None)
+            if (day, seq) > latest:
+                self.latest_scan_moment[did] = (day, seq)
+                self.deployments[did]["packages"] = {ep: kv[0] for ep, kv in run.items()}
+            return 200, {"deployment": {"deployment_id": did}}
 
         if path == "/plans":
             slots = body["slots"]
-            via_cache: dict[str, dict] = {}
-            exposures_list = []
-            for key in sorted(self.open_exposures):
-                e = self.open_exposures[key]
-                did = e["deployment_id"]
-                if did not in via_cache:
-                    via_cache[did] = self._compute_via(did)
-                exposures_list.append({**e, "via": via_cache[did][(e["ecosystem"], e["package"])]})
-
             deps_view = {}
+            exposures_list = []
+            active_advs = {aid: adv for aid, adv in self.advisories.items() if aid not in self.adv_withdrawn}
             for did, dep in self.deployments.items():
+                pkgs = dep["packages"]
                 reqs = {}
-                for ep, vk in dep["packages"].items():
-                    edges = self.all_requires.get((ep, vk))
+                for ep, vkey in pkgs.items():
+                    edges = self.all_requires.get((ep, vkey))
                     if edges:
                         reqs[ep] = edges
                 deps_view[did] = {
+                    "team_id": dep["team_id"],
                     "criticality": dep["criticality"],
                     "windows": dep["windows"],
                     "frozen": any(f <= day <= u for f, u in self.freezes.get(did, ())),
                     "freezes": list(self.freezes.get(did, ())),
-                    "packages": dep["packages"],
+                    "packages": pkgs,
                     "requirements": reqs,
                 }
+                live = self.live.get(did)
+                if live:
+                    for aid in sorted(live["held"]):
+                        rec = live["held"][aid]
+                        adv = active_advs[aid]
+                        exposures_list.append({
+                            "deployment_id": did,
+                            "advisory_id": aid,
+                            "ecosystem": adv["ecosystem"],
+                            "package": adv["package"],
+                            "opened_day": rec["opened_day"],
+                            "fix_by": sim.fix_by(rec["opened_day"], adv["severity"]),
+                            "via": rec["via"],
+                            "accepted_until": self._until(did, aid, day),
+                        })
 
+            outcomes = self._build_outcomes(day)
             t0 = time.perf_counter()
-            raw_upgrades = self.plan_fn(
-                day,
-                slots,
-                deps_view,
-                self.active_releases,
-                self.advisories,
-                exposures_list,
-            )
-            dt = time.perf_counter() - t0
-            self.plan_times.append(dt)
+            with rules.search_budget() as bg:
+                raw = self.plan_fn(day, slots, deps_view, self.active_releases, active_advs, exposures_list, outcomes)
+                dt = time.perf_counter() - t0
+                self.plan_times.append(dt)
+                if self.check_guard:
+                    bg.required = True
+                    g = baseline_planner.guard(raw, day, slots, deps_view, self.active_releases, active_advs, exposures_list)
+                    if g != raw:
+                        self.guard_mismatches += 1
+                        raw = g
+                self.budget_hits += bg.hits
 
-            if self.check_guard:
-                guarded = baseline_planner.guard(
-                    raw_upgrades,
-                    day,
-                    slots,
-                    deps_view,
-                    self.active_releases,
-                    self.advisories,
-                    exposures_list,
-                )
-                if guarded != raw_upgrades:
-                    self.guard_mismatches += 1
-                    raw_upgrades = guarded
-
-            upgrades = [
-                {"deployment_id": did, "ecosystem": eco, "package": pkg, "version": ver_text}
-                for did, eco, pkg, ver_text in raw_upgrades
-            ]
-            if self.track_stats:
-                plain_u = sum(1 for u in upgrades if u["ecosystem"] == "plain")
-                shared_u = len(upgrades) - plain_u
-                shared_slots = len({
-                    (u["ecosystem"], u["package"], versions.parse(u["ecosystem"], u["version"]))
-                    for u in upgrades if u["ecosystem"] != "plain"
-                })
-                self.daily_stats.append({
-                    "day": day,
-                    "slots": slots,
-                    "used_slots": plain_u + shared_slots,
-                    "plain_slots": plain_u,
-                    "shared_slots": shared_slots,
-                    "shared_upgrades": shared_u,
-                    "plan_ms": dt * 1000.0,
-                })
+            upgrades = []
+            for did, eco, pkg, vtext in raw:
+                upgrades.append({"deployment_id": did, "ecosystem": eco, "package": pkg, "version": vtext})
+                vkey = versions.parse(eco, vtext)
+                self.plan_history.append((day, seq, did, self.deployments[did]["team_id"], eco, pkg, vkey, vtext))
             return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
 
         raise ValueError(f"Unexpected POST {path}")
@@ -376,145 +455,121 @@ class InProcessServiceV3:
     def get(self, path: str, token: str, **params) -> dict:
         del token
         if path == "/exposures":
-            limit = int(params.get("limit", 100))
+            limit = int(params.get("limit", 500))
             after = params.get("after")
             after_key = tuple(after.split("/")) if after else None
             eco_filter = params.get("ecosystem")
-            via_cache: dict[str, dict] = {}
             rows = []
-            for key in sorted(self.open_exposures):
-                if after_key is not None and key <= after_key:
+            for did in sorted(self.deployments):
+                live = self.live.get(did)
+                if not live:
                     continue
-                e = self.open_exposures[key]
-                if eco_filter and e["ecosystem"] != eco_filter:
-                    continue
-                did, aid = key
-                adv = self.advisories[aid]
-                ep = (e["ecosystem"], e["package"])
-                if did not in via_cache:
-                    via_cache[did] = self._compute_via(did)
-                rows.append({
-                    "deployment_id": did,
-                    "advisory_id": aid,
-                    "ecosystem": e["ecosystem"],
-                    "package": e["package"],
-                    "version": self.dep_pkg_texts[did][ep],
-                    "via": via_cache[did][ep],
-                    "opened_day": e["opened_day"],
-                    "fix_by": e["fix_by"],
-                    "exploited": adv["exploited_day"] is not None,
-                    "overdue": self.highest_day > e["fix_by"],
-                })
+                for aid in sorted(live["held"]):
+                    key = (did, aid)
+                    if after_key is not None and key <= after_key:
+                        continue
+                    rec = live["held"][aid]
+                    adv = self.advisories[aid]
+                    if eco_filter and adv["ecosystem"] != eco_filter:
+                        continue
+                    due = sim.fix_by(rec["opened_day"], adv["severity"])
+                    until = self._until(did, aid, self.highest_day)
+                    exp_day = adv["exploited_day"]
+                    rows.append({
+                        "deployment_id": did,
+                        "advisory_id": aid,
+                        "ecosystem": adv["ecosystem"],
+                        "package": adv["package"],
+                        "version": rec["version"],
+                        "via": rec["via"],
+                        "opened_day": rec["opened_day"],
+                        "fix_by": due,
+                        "exploited": exp_day is not None and exp_day <= self.highest_day,
+                        "overdue": self.highest_day > due and until is None,
+                        "accepted_until": until,
+                    })
+                    if len(rows) > limit:
+                        break
                 if len(rows) > limit:
                     break
-            has_more = len(rows) > limit
-            return {"exposures": rows[:limit], "has_more": has_more}
+            return {"exposures": rows[:limit], "has_more": len(rows) > limit}
         raise ValueError(f"Unexpected GET {path}")
 
 
-def run_quarter(quarter: dict, plan_fn: Callable, *, track_stats: bool = False) -> dict:
-    svc = InProcessServiceV3(plan_fn, track_stats=track_stats)
+def run_quarter(quarter: dict, plan_fn: Callable, *, check_guard: bool = True) -> dict:
+    svc = InProcessServiceV4(plan_fn, check_guard=check_guard)
     world = sim.World(quarter, svc)
     res = world.play()
+    times_ms = [t * 1000.0 for t in svc.plan_times]
     return {
         "loss": res.loss,
         "days": res.days,
+        "mean_plan_ms": statistics.mean(times_ms) if times_ms else 0.0,
+        "max_plan_ms": max(times_ms) if times_ms else 0.0,
         "guard_mismatches": svc.guard_mismatches,
-        "max_plan_ms": max(svc.plan_times) * 1000.0 if svc.plan_times else 0.0,
-        "mean_plan_ms": statistics.mean(svc.plan_times) * 1000.0 if svc.plan_times else 0.0,
-        "p95_plan_ms": (
-            sorted(svc.plan_times)[int(0.95 * (len(svc.plan_times) - 1))] * 1000.0
-            if svc.plan_times
-            else 0.0
-        ),
-        "daily_stats": svc.daily_stats,
+        "budget_hits": svc.budget_hits,
     }
 
 
-def _eval_seed_task(task: tuple[int, str, bool, str, int | None]):
-    seed, profile, is_largest, module_name, fixed_slots = task
-    mod = importlib.import_module(module_name)
+def _eval_pair(args: tuple[int, str, str, bool]) -> tuple[int, dict, dict]:
+    seed, profile, mod_name, is_largest = args
     kwargs = {"profile": profile}
     if is_largest:
         kwargs.update(sim.largest(profile))
     q = sim.make_quarter(seed, **kwargs)
-    if fixed_slots is not None:
-        for ev in q["days"]:
-            ev["slots"] = fixed_slots
-    r_base = run_quarter(q, baseline_planner.plan)
-    r_opt = run_quarter(q, mod.plan)
-    return seed, r_base, r_opt
-
-
-def _print_suite(title: str, rows: list[tuple[int, dict, dict]]) -> None:
-    print(f"\n=== {title} ({len(rows)} seeds) ===")
-    gains = []
-    base_losses = []
-    opt_losses = []
-    opt_max_ms = 0.0
-    opt_mean_ms_list = []
-    total_gm = 0
-
-    for seed, rb, ro in rows:
-        b, o = rb["loss"], ro["loss"]
-        g = (b - o) / b * 100.0 if b else 0.0
-        gains.append(g)
-        base_losses.append(b)
-        opt_losses.append(o)
-        opt_max_ms = max(opt_max_ms, ro["max_plan_ms"])
-        opt_mean_ms_list.append(ro["mean_plan_ms"])
-        total_gm += ro["guard_mismatches"]
-        print(
-            f"seed={seed:3d} | baseline={b:>12,d} ({rb['max_plan_ms']:6.2f}ms) | "
-            f"planner={o:>12,d} ({g:+6.2f}%, {ro['max_plan_ms']:6.2f}ms, gm={ro['guard_mismatches']})"
-        )
-
-    print(
-        f"SUMMARY | baseline_mean={statistics.mean(base_losses):>12,.1f} | "
-        f"planner_mean={statistics.mean(opt_losses):>12,.1f} | "
-        f"mean_gain={statistics.mean(gains):+6.2f}% "
-        f"(min={min(gains):+6.2f}%, max={max(gains):+6.2f}%) | "
-        f"planner_ms: mean={statistics.mean(opt_mean_ms_list):.2f}, worst={opt_max_ms:.2f} | gm={total_gm}"
-    )
+    cand_mod = importlib.import_module(mod_name)
+    rb = run_quarter(q, baseline_planner.plan, check_guard=False)
+    rc = run_quarter(q, cand_mod.plan, check_guard=True)
+    return seed, rb, rc
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark Stage 3 planner vs Stage-3 §14 baseline")
-    parser.add_argument("--seeds", type=int, nargs="*", default=list(range(1, 11)))
-    parser.add_argument("--profiles", nargs="*", default=list(sim.PROFILES))
-    parser.add_argument("--largest-seeds", type=int, nargs="*", default=[1, 2, 3])
-    parser.add_argument("--alt-seeds", type=int, nargs="*", default=[])
-    parser.add_argument("--workers", type=int, default=min(8, max(1, (os.cpu_count() or 4) - 1)))
-    parser.add_argument("--module", default="app.planner")
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description="Stage 4 world_4 offline benchmark")
+    ap.add_argument("--seeds", type=int, nargs="+", default=list(range(1, 11)))
+    ap.add_argument("--profiles", nargs="+", default=list(sim.PROFILES))
+    ap.add_argument("--planner", default="app.planner")
+    ap.add_argument("--largest", action="store_true")
+    ap.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 1))
+    args = ap.parse_args()
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for profile in args.profiles:
-            if args.seeds:
-                rows = list(pool.map(
-                    _eval_seed_task,
-                    [(s, profile, False, args.module, None) for s in args.seeds],
-                ))
-                _print_suite(f"world_3 profile={profile} (200 deps, 60 pkgs, 400 advs, 90d)", rows)
+    t_start = time.perf_counter()
+    for profile in args.profiles:
+        tag = f"largest({profile})" if args.largest else profile
+        print(f"\n=== Stage 4 world_4 benchmark: {tag} (seeds={args.seeds}) ===", flush=True)
+        jobs = [(s, profile, args.planner, args.largest) for s in args.seeds]
+        if args.workers > 1 and len(jobs) > 1:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:
+                results = list(pool.map(_eval_pair, jobs))
+        else:
+            results = [_eval_pair(j) for j in jobs]
 
-            if args.largest_seeds:
-                rows = list(pool.map(
-                    _eval_seed_task,
-                    [(s, profile, True, args.module, None) for s in args.largest_seeds],
-                ))
-                _print_suite(f"world_3 LARGEST profile={profile} (300 deps, 100 pkgs, 600 advs, 180d)", rows)
-
-        if args.alt_seeds:
-            rows_tight = list(pool.map(
-                _eval_seed_task,
-                [(s, "shared", False, args.module, 5) for s in args.alt_seeds],
-            ))
-            _print_suite("Alternate regime: shared tight slots (slots=5/day)", rows_tight)
-            rows_wide = list(pool.map(
-                _eval_seed_task,
-                [(s, "staggered", False, args.module, 50) for s in args.alt_seeds],
-            ))
-            _print_suite("Alternate regime: staggered generous slots (slots=50/day)", rows_wide)
+        b_losses, c_losses, gains, max_ms, mean_ms = [], [], [], [], []
+        total_gm = 0
+        total_hits = 0
+        for seed, rb, rc in results:
+            gain = (rb["loss"] - rc["loss"]) / rb["loss"] * 100.0 if rb["loss"] else 0.0
+            b_losses.append(rb["loss"])
+            c_losses.append(rc["loss"])
+            gains.append(gain)
+            max_ms.append(rc["max_plan_ms"])
+            mean_ms.append(rc["mean_plan_ms"])
+            total_gm += rc["guard_mismatches"]
+            total_hits += rc["budget_hits"]
+            print(
+                f"  seed={seed:3d} | base={rb['loss']:>13,d} | plan={rc['loss']:>13,d} | "
+                f"gain={gain:+6.2f}% | mean={rc['mean_plan_ms']:5.1f}ms max={rc['max_plan_ms']:6.1f}ms | "
+                f"gm={rc['guard_mismatches']} hits={rc['budget_hits']}",
+                flush=True,
+            )
+        print(
+            f"SUMMARY {tag:22s} | base_mean={statistics.mean(b_losses):>13,.0f} | "
+            f"plan_mean={statistics.mean(c_losses):>13,.0f} | "
+            f"mean_gain={statistics.mean(gains):+6.2f}% (min={min(gains):+6.2f}%, max={max(gains):+6.2f}%) | "
+            f"mean_ms={statistics.mean(mean_ms):5.2f} worst_ms={max(max_ms):6.2f} | "
+            f"gm={total_gm} hits={total_hits}",
+            flush=True,
+        )
+    print(f"\nElapsed: {time.perf_counter() - t_start:.1f}s")
 
 
 if __name__ == "__main__":

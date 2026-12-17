@@ -1,5 +1,5 @@
-"""Invariant, dependency-bundle, freeze/yank, mutation-safety, permutation-invariance,
-fuzz, and adversarial latency tests for the Stage 3 planner."""
+"""Invariant, dependency-bundle, freeze/yank, accepted-risk, outcomes/interrupted-team,
+mutation-safety, permutation-invariance, fuzz, and adversarial latency tests for the Stage 4 planner."""
 from __future__ import annotations
 
 import copy
@@ -9,18 +9,18 @@ import time
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent
-STAGE3_DIR = BENCH_DIR.parent
-if str(STAGE3_DIR) not in sys.path:
-    sys.path.insert(0, str(STAGE3_DIR))
+STAGE4_DIR = BENCH_DIR.parent
+if str(STAGE4_DIR) not in sys.path:
+    sys.path.insert(0, str(STAGE4_DIR))
 
 from app import baseline_planner, planner, rules, versions  # noqa: E402
 
 
-def _assert_contract(plan_fn, day, slots, deployments, releases, advisories, exposures):
-    snap = copy.deepcopy((deployments, releases, advisories, exposures))
-    out1 = plan_fn(day, slots, deployments, releases, advisories, exposures)
-    assert (deployments, releases, advisories, exposures) == snap, "planner mutated inputs!"
-    out2 = plan_fn(day, slots, deployments, releases, advisories, exposures)
+def _assert_contract(plan_fn, day, slots, deployments, releases, advisories, exposures, outcomes=()):
+    snap = copy.deepcopy((deployments, releases, advisories, exposures, list(outcomes)))
+    out1 = plan_fn(day, slots, deployments, releases, advisories, exposures, outcomes)
+    assert (deployments, releases, advisories, exposures, list(outcomes)) == snap, "planner mutated inputs!"
+    out2 = plan_fn(day, slots, deployments, releases, advisories, exposures, outcomes)
     assert out1 == out2, "planner is not deterministic!"
     assert isinstance(out1, list)
     assert rules.slot_cost(out1) <= slots, f"exceeded slots: cost={rules.slot_cost(out1)} > {slots}"
@@ -481,6 +481,155 @@ def test_star_union_filtered_member_no_phantom_slot():
         assert rules.slot_cost(out) == min(s, 4)
 
 
+def test_accepted_risk_skipped_and_rule4_ignored():
+    """Exposures accepted on plan day are skipped for tight slots and ignored by Rule 4."""
+    k1, k2 = versions.parse("plain", "1.0.0"), versions.parse("plain", "2.0.0")
+    ep = ("plain", "app")
+    rels = {ep: [(k1, "1.0.0", []), (k2, "2.0.0", [])]}
+    deps = {
+        "d1": {"team_id": "t1", "criticality": 5, "windows": [0], "frozen": False, "freezes": [],
+               "packages": {ep: k1}, "requirements": {}},
+        "d2": {"team_id": "t1", "criticality": 1, "windows": [0], "frozen": False, "freezes": [],
+               "packages": {ep: k1}, "requirements": {}},
+    }
+    advs = {
+        "A1": {"ecosystem": "plain", "package": "app", "ranges": [(k1, k2)],
+               "severity": 95, "likelihood": 900, "published_day": 0, "exploited_day": 0},
+    }
+    exps = [
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "app",
+         "opened_day": 0, "fix_by": 7, "via": ["app"], "accepted_until": 40},
+        {"deployment_id": "d2", "advisory_id": "A1", "ecosystem": "plain", "package": "app",
+         "opened_day": 0, "fix_by": 7, "via": ["app"], "accepted_until": None},
+    ]
+    out = _assert_contract(planner.plan, 7, 1, deps, rels, advs, exps)
+    assert out == [("d2", "plain", "app", "2.0.0")], f"should pick unaccepted d2 over accepted d1: {out}"
+
+    # Only accepted exposure open -> Rule 4 allows 0 upgrades without guard intervention
+    exps_only_acc = [exps[0]]
+    _assert_contract(planner.plan, 7, 1, deps, rels, advs, exps_only_acc)
+
+
+def test_interrupted_team_deprioritized_and_rule4_preserved():
+    """Outcomes showing a team failed all upgrades yesterday deprioritize that team vs healthy team."""
+    k1, k2 = versions.parse("plain", "1.0.0"), versions.parse("plain", "2.0.0")
+    ep = ("plain", "app")
+    rels = {ep: [(k1, "1.0.0", []), (k2, "2.0.0", [])]}
+    deps = {
+        f"down_{i}": {"team_id": "t_down", "criticality": 5, "windows": [0, 1, 2, 3, 4, 5, 6],
+                      "frozen": False, "freezes": [], "packages": {ep: k1}, "requirements": {}}
+        for i in range(5)
+    }
+    deps["up_0"] = {"team_id": "t_up", "criticality": 4, "windows": [0, 1, 2, 3, 4, 5, 6],
+                    "frozen": False, "freezes": [], "packages": {ep: k1}, "requirements": {}}
+    advs = {
+        "A1": {"ecosystem": "plain", "package": "app", "ranges": [(k1, k2)],
+               "severity": 80, "likelihood": 100, "published_day": 0, "exploited_day": None},
+    }
+    exps = [
+        {"deployment_id": did, "advisory_id": "A1", "ecosystem": "plain", "package": "app",
+         "opened_day": 0, "fix_by": 30, "via": ["app"], "accepted_until": None}
+        for did in sorted(deps)
+    ]
+    # Yesterday (day 9): all 5 t_down deployments failed; t_up confirmed another package
+    outcomes = [
+        {"day": 9, "deployment_id": f"down_{i}", "team_id": "t_down", "ecosystem": "plain",
+         "package": "other", "version": "2.0.0", "confirmed": False}
+        for i in range(5)
+    ] + [
+        {"day": 9, "deployment_id": "up_0", "team_id": "t_up", "ecosystem": "plain",
+         "package": "other", "version": "2.0.0", "confirmed": True}
+    ]
+    out1 = _assert_contract(planner.plan, 10, 1, deps, rels, advs, exps, outcomes)
+    assert out1 == [("up_0", "plain", "app", "2.0.0")], f"expected healthy t_up over down t_down, got {out1}"
+
+    # With 6 slots, Rule 4 still requires filling remaining slots with t_down
+    out6 = _assert_contract(planner.plan, 10, 6, deps, rels, advs, exps, outcomes)
+    assert len(out6) == 6
+
+    # Permutation invariance over outcomes order
+    rev_out = _assert_contract(planner.plan, 10, 1, deps, rels, advs, exps, list(reversed(outcomes)))
+    assert rev_out == out1
+
+
+def test_pending_late_scan_deprioritized_vs_fresh():
+    """Repeated unconfirmed attempts on a healthy team's (dep, pkg) yield to fresh exposures."""
+    k1, k2 = versions.parse("plain", "1.0.0"), versions.parse("plain", "2.0.0")
+    ep = ("plain", "app")
+    rels = {ep: [(k1, "1.0.0", []), (k2, "2.0.0", [])]}
+    deps = {
+        "d_pend": {"team_id": "t1", "criticality": 5, "windows": [0, 1, 2, 3, 4, 5, 6],
+                   "frozen": False, "freezes": [], "packages": {ep: k1}, "requirements": {}},
+        "d_fresh": {"team_id": "t1", "criticality": 4, "windows": [0, 1, 2, 3, 4, 5, 6],
+                    "frozen": False, "freezes": [], "packages": {ep: k1}, "requirements": {}},
+        "d_ok": {"team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6],
+                 "frozen": False, "freezes": [], "packages": {ep: k2}, "requirements": {}},
+    }
+    advs = {
+        "A1": {"ecosystem": "plain", "package": "app", "ranges": [(k1, k2)],
+               "severity": 80, "likelihood": 100, "published_day": 0, "exploited_day": None},
+    }
+    exps = [
+        {"deployment_id": "d_pend", "advisory_id": "A1", "ecosystem": "plain", "package": "app",
+         "opened_day": 0, "fix_by": 30, "via": ["app"], "accepted_until": None},
+        {"deployment_id": "d_fresh", "advisory_id": "A1", "ecosystem": "plain", "package": "app",
+         "opened_day": 0, "fix_by": 30, "via": ["app"], "accepted_until": None},
+    ]
+    # t1 is healthy (d_ok confirmed on days 8 and 9); d_pend was attempted twice unconfirmed -> likely pending late scan!
+    outcomes = [
+        {"day": 8, "deployment_id": "d_pend", "team_id": "t1", "ecosystem": "plain", "package": "app", "version": "2.0.0", "confirmed": False},
+        {"day": 9, "deployment_id": "d_pend", "team_id": "t1", "ecosystem": "plain", "package": "app", "version": "2.0.0", "confirmed": False},
+        {"day": 8, "deployment_id": "d_ok", "team_id": "t1", "ecosystem": "plain", "package": "app", "version": "2.0.0", "confirmed": True},
+        {"day": 9, "deployment_id": "d_ok", "team_id": "t1", "ecosystem": "plain", "package": "app", "version": "2.0.0", "confirmed": True},
+    ]
+    out = _assert_contract(planner.plan, 10, 1, deps, rels, advs, exps, outcomes)
+    assert out == [("d_fresh", "plain", "app", "2.0.0")], f"expected fresh d_fresh over pending d_pend, got {out}"
+
+
+def test_max_volume_outcomes_latency():
+    """Max-volume 180k exposures + 14 days of outcomes stays well under 500 ms on 2 cores."""
+    k1, k2 = versions.parse("plain", "1.0.0"), versions.parse("plain", "2.0.0")
+    rels = {("plain", f"p{i:02d}"): [(k1, "1.0.0", []), (k2, "2.0.0", [])] for i in range(30)}
+    deps = {
+        f"d{i:03d}": {
+            "team_id": f"t{i % 20:02d}", "criticality": (i % 5) + 1, "windows": [0, 1, 2, 3, 4, 5, 6],
+            "frozen": False, "freezes": [],
+            "packages": {("plain", f"p{j:02d}"): k1 for j in range(30)},
+            "requirements": {},
+        }
+        for i in range(300)
+    }
+    advs = {
+        f"A{i:03d}": {
+            "ecosystem": "plain", "package": f"p{i % 30:02d}", "ranges": [(k1, k2)],
+            "severity": 50 + (i % 50), "likelihood": 100, "published_day": 0, "exploited_day": None,
+        }
+        for i in range(600)
+    }
+    exps = [
+        {"deployment_id": did, "advisory_id": aid, "ecosystem": "plain", "package": adv["package"],
+         "opened_day": 0, "fix_by": 30, "via": [adv["package"]], "accepted_until": None}
+        for did in sorted(deps) for aid, adv in advs.items()
+    ]
+    # 14 days x 300 outcomes = 4,200 outcome rows
+    outcomes = [
+        {"day": 20 + d, "deployment_id": f"d{i:03d}", "team_id": f"t{i % 20:02d}",
+         "ecosystem": "plain", "package": f"p{d % 30:02d}", "version": "2.0.0",
+         "confirmed": (i % 20) >= 10}
+        for d in range(14) for i in range(300)
+    ]
+    t0 = time.perf_counter()
+    with rules.search_budget() as bg:
+        out = planner.plan(35, 1000, deps, rels, advs, exps, outcomes)
+        ms = (time.perf_counter() - t0) * 1000.0
+        g = baseline_planner.guard(out, 35, 1000, deps, rels, advs, exps)
+    assert g == out
+    assert bg.hits == 0
+    assert rules.slot_cost(out) == 1000
+    print(f"  [latency] 180k exps + 4200 outcomes: {ms:.1f} ms, hits={bg.hits}")
+    assert ms < 500.0, f"too slow: {ms:.1f} ms"
+
+
 def main():
     tests = [
         test_spec_stage3_bundle_example,
@@ -494,12 +643,16 @@ def main():
         test_unfixable_dep_traps_and_search_budget,
         test_crossing_ranges_3000_releases_with_deps,
         test_star_union_filtered_member_no_phantom_slot,
+        test_accepted_risk_skipped_and_rule4_ignored,
+        test_interrupted_team_deprioritized_and_rule4_preserved,
+        test_pending_late_scan_deprioritized_vs_fresh,
+        test_max_volume_outcomes_latency,
     ]
     for fn in tests:
         t0 = time.perf_counter()
         fn()
         print(f"PASS {fn.__name__} ({(time.perf_counter() - t0) * 1000:.1f} ms)")
-    print(f"\nALL {len(tests)}/{len(tests)} Stage 3 planner tests PASSED!")
+    print(f"\nALL {len(tests)}/{len(tests)} Stage 4 planner tests PASSED!")
 
 
 if __name__ == "__main__":
