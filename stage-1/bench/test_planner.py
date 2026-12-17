@@ -209,7 +209,18 @@ def test_randomized_adversarial_fuzz():
                             "opened_day": opened,
                             "fix_by": planner._fix_by(opened, adv["severity"]),
                         })
-        _assert_contract(planner.plan, day, slots, deps, rels, advs, exps)
+        out_orig = _assert_contract(planner.plan, day, slots, deps, rels, advs, exps)
+        # Verify permutation invariance (independent of dict/list insertion order)
+        dep_keys = list(deps)
+        adv_keys = list(advs)
+        rng.shuffle(dep_keys)
+        rng.shuffle(adv_keys)
+        deps_shuf = {k: deps[k] for k in dep_keys}
+        advs_shuf = {k: advs[k] for k in adv_keys}
+        exps_shuf = list(exps)
+        rng.shuffle(exps_shuf)
+        out_shuf = planner.plan(day, slots, deps_shuf, rels, advs_shuf, exps_shuf)
+        assert out_shuf == out_orig, f"order-dependent plan on trial {trial}"
 
 
 def test_180k_worst_case_latency():

@@ -61,8 +61,8 @@ def _index_packages(day: int, releases: dict, advisories: dict):
     """Build per-package advisory lists, version bitmasks, newest safe indices,
     newest-dominance suffixes, and imminent pending-fix publication days."""
     advs_by_pkg: dict[str, list[str]] = defaultdict(list)
-    for aid, adv in advisories.items():
-        advs_by_pkg[adv["package"]].append(aid)
+    for aid in sorted(advisories):
+        advs_by_pkg[advisories[aid]["package"]].append(aid)
 
     cover_masks: dict[str, list[int]] = {}
     safe_latest_idx: dict[str, int] = {}
@@ -358,6 +358,8 @@ def plan(
     fallback_closers: list[tuple[float, str, str, tuple[int, int, int]]] = []
 
     for (did, pkg), open_items in exp_by_pair.items():
+        if len(open_items) > 1:
+            open_items.sort()
         dep = deployments[did]
         cur_v = dep["packages"].get(pkg)
         if cur_v is None:
