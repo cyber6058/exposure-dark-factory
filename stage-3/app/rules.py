@@ -121,7 +121,18 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
         return None
     start = thread_time_ns()
     try:
-        stamp = (tuple(running.items()), frozenset(moved))
+        # Extensions start from a legal partial plan. No constraint crosses
+        # ecosystems, so unrelated packages cannot be part of a minimal repair.
+        if not remaining:
+            if key[0] == "plain":
+                return None
+            targets = [v for v in targets if (key, v) in paid]
+            if not targets:
+                return None
+        eco = key[0]
+        running = {p: v for p, v in running.items() if p[0] == eco}
+        moved = frozenset(p for p in moved if p[0] == eco)
+        stamp = (tuple(running.items()), moved)
         choices = budget.cache.get(stamp) if budget else None
         if choices is None:
             choices = survivors(running, moved, needs, releases)
@@ -129,6 +140,9 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
                 budget.cache[stamp] = choices
         if len(choices[key]) <= 1:
             return None
+        if not remaining:
+            choices = {p: values[:1] + [v for v in values[1:] if (p, v) in paid]
+                       for p, values in choices.items()}
         return _search(running, moved, needs, choices, key, targets, remaining, paid, fewest)
     finally:
         if budget:
