@@ -1,5 +1,5 @@
 """Section 14 reference policy and independent plan constraints."""
-from .rules import broken, closing_set, requirements
+from .rules import broken, closing_set, requirements, holds
 from bisect import bisect_left, bisect_right, insort
 
 
@@ -68,8 +68,10 @@ class Selection:
         self.shared = {}
         self.paid = set()
         self.output = []
+        self.compatible = {d: {} for d in self.running}
 
     def add(self, did, changes):
+        self.compatible[did].clear()
         for p, v in changes.items():
             if p[0] == "plain":
                 self.slots -= 1
@@ -91,14 +93,22 @@ class Selection:
             return None
         if not self.needs:
             return {pkg: target}
-        choices = _fixes(versions, current, ranges)
         if single:
-            # Existing moves already satisfy rule 3. Only edges touching pkg
-            # can have changed as a result of this single additional move.
-            for v in choices:
-                if not broken({**running, pkg: v}, {pkg}, self.needs):
-                    return {pkg: v}
-            return None
+            # Once all slots are paid, that shared target list cannot grow.
+            # Other deployments never affect edge compatibility on this one.
+            cache = self.compatible[did]
+            entry = pkg, bool(self.slots)
+            if entry not in cache:
+                incoming = [bounds for p, k in running.items()
+                            for q, bounds in self.needs.get((p, k), ()) if q == pkg]
+                cache[entry] = [
+                    v for v in versions if v > current
+                    and all(holds(v, bounds) for bounds in incoming)
+                    and all(holds(running.get(q), bounds)
+                            for q, bounds in self.needs.get((pkg, v), ()))]
+            target = first_fix(cache[entry], current, ranges)
+            return {pkg: target} if target is not None else None
+        choices = _fixes(versions, current, ranges)
         return closing_set(running, self.moved[did], self.needs, self.releases,
                            pkg, choices, self.slots, self.paid, fewest=fewest)
 
@@ -147,10 +157,14 @@ def plan(day, slots, deployments, releases, advisories, exposures):
         ranked = retry
         if changed:
             continue
-        for _, did, aid, pkg in ranked:
+        for i, (_, did, aid, pkg) in enumerate(ranked):
             move = state.fix(did, aid, pkg, fewest=True)
             if move:
                 state.add(did, move)
+                # A later feasible extension would also have been feasible
+                # earlier, including all intervening moves on its deployment.
+                # Discard only the prefix proven impossible by exact search.
+                ranked = ranked[i + 1:]
                 break
         else:
             break
@@ -194,16 +208,12 @@ def guard(proposed, day, slots, deployments, releases, advisories, exposures):
         if p in groups[did]:
             state.add(did, {p: v})
     if state.slots:
-        # Each successful addition is permanent. Repeat to account for newly
-        # shared targets that can make an earlier bundle affordable.
-        while state.slots:
-            before = len(state.output)
-            for did, aid, pkg, _ in state.candidates(exposures):
-                moves = state.fix(did, aid, pkg)
-                if moves:
-                    state.add(did, moves)
-                    if not state.slots:
-                        break
-            if len(state.output) == before:
-                break
+        # Any later feasible extension would have fit at the earlier check
+        # too. Include intervening moves on that deployment in its witness.
+        for did, aid, pkg, _ in state.candidates(exposures):
+            moves = state.fix(did, aid, pkg)
+            if moves:
+                state.add(did, moves)
+                if not state.slots:
+                    break
     return state.output

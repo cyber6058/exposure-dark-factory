@@ -118,22 +118,24 @@ class Fleet:
         summaries = self.history.summaries
         if day not in summaries:
             count = overdue = exploited = risk = 0
-            factors = {}
-            for aid, adv in self.advisories.items():
-                flag = adv["exploited_day"]
-                active = flag is not None and flag <= day
-                severity = adv["severity"]
-                factors[aid] = day - grace(severity), active, severity * (10 if active else 1)
+            factors = {aid: (grace(adv["severity"]), adv["exploited_day"], adv["severity"])
+                       for aid, adv in self.advisories.items()}
             for did in self.sorted_ids:
                 view = self.history.snapshot(did, day)
                 count += len(view.opened)
-                score = 0
-                for aid, opened in view.opened.items():
-                    cutoff, active, weight = factors[aid]
-                    late = opened < cutoff
+                if len(view.opened) >= 64:
+                    late, active, score = self.history.totals(view.opened, day, factors)
                     overdue += late
                     exploited += active
-                    score += weight * (5 if late else 1)
+                else:
+                    score = 0
+                    for aid, opened in view.opened.items():
+                        delay, flag, severity = factors[aid]
+                        late = day > opened + delay
+                        active = flag is not None and flag <= day
+                        overdue += late
+                        exploited += active
+                        score += severity * (10 if active else 1) * (5 if late else 1)
                 risk += view.criticality * score
             if len(summaries) >= 512:
                 summaries.popitem(last=False)
@@ -378,6 +380,7 @@ class Fleet:
             if adv["exploited_day"] is not None:
                 conflict("already_exploited")
             adv["exploited_day"] = day
+            self.history.weights.clear()
             result = self.advisory(target)
         elif action in ("scans", "changes"):
             if action == "scans":

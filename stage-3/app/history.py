@@ -42,6 +42,7 @@ class History:
                      for d, dep in deployments.items()}
         self.pages = OrderedDict()
         self.summaries = OrderedDict()
+        self.weights = OrderedDict()
 
     def snapshot(self, did, day):
         rows = self.rows[did]
@@ -61,6 +62,7 @@ class History:
             for aid in opened:
                 origins[aid] = day
             self.pages.pop((did, day), None)
+            self.weights.pop(id(origins), None)
         dep = fleet.deployments[did]
         row = Snapshot(day, dep["criticality"], dep["windows"], fleet.last_scans[did],
                        fleet.scan_text[did], fleet.via[did], origins)
@@ -79,3 +81,37 @@ class History:
                 self.pages.popitem(last=False)
             self.pages[key] = index
         return self.pages[key].get(ecosystem, ())
+
+    def totals(self, opened, day, factors):
+        """Cache a step function for each large, unchanged exposure set.
+
+        A deadline multiplies the base by five. Exploitation multiplies it
+        by ten. When both apply the two increments interact by 4 * 9.
+        """
+        key = id(opened)
+        if key not in self.weights:
+            changes = {}
+            base = 0
+            for aid, start in opened.items():
+                delay, active, weight = factors[aid]
+                base += weight
+                due = start + delay + 1
+                late = changes.setdefault(due, [0, 0, 0])
+                late[0] += 1
+                late[2] += weight * 4
+                if active is not None:
+                    exploit = changes.setdefault(active, [0, 0, 0])
+                    exploit[1] += 1
+                    exploit[2] += weight * 9
+                    changes[max(due, active)][2] += weight * 36
+            points, values = [], [(0, 0, base)]
+            for when, (dl, de, dr) in sorted(changes.items()):
+                late, exploited, risk = values[-1]
+                points.append(when)
+                values.append((late + dl, exploited + de, risk + dr))
+            if len(self.weights) >= 900:
+                self.weights.popitem(last=False)
+            # Keep a strong reference so identities cannot be recycled.
+            self.weights[key] = opened, points, values
+        _, points, values = self.weights[key]
+        return values[bisect_right(points, day)]
