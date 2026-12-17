@@ -1,30 +1,25 @@
-"""Optimized Stage 3 dependency-aware, slot-sharing bundle patch planner.
+"""Optimized Stage 4 dependency-aware, outcomes-aware, slot-sharing bundle patch planner.
 
 Principles:
 1. Dependency-aware simultaneous bundle resolution with boundary deduplication:
    Models exact Rule 3 requirements (including requirements of currently running
    yanked releases via `rules.requirements`). Uses an incremental reverse-edge
    checker (`_first_broken_fast`), static connected-component bundle caching,
-   and exact incoming-boundary representative roots so every distinct subset of
-   broken clients is evaluated in O(deg) roots regardless of release count.
-2. Unified multi-slot & shared-slot fleet consolidation:
-   Every `plain` bundle of size `k` costs `k` slots; every non-`plain` bundle
-   signature `S = frozenset((ep, vkey), ...)` shares its slots across ALL
-   eligible deployments needing `S` or any subset `S' <= S`. Actions are scored
-   on a unified per-slot shadow-price deferral currency with freeze-aware future
-   eligibility bitmasks (`dep["freezes"]` lookahead):
-   - Plain bundle: `defer_val(B, c * lam) / c`
-   - Shared bundle: `((C_defer(today U other, c * mu0) - C_defer(other, c * mu0)) - c * mu0) / c`
-3. Dynamic slot-reuse, same-deployment unblocking & 0-slot piggybacking:
-   As shared slots are paid, overlapping shared bundles immediately re-score at
-   their reduced marginal slot cost; as any deployment package upgrades (single
-   or multi-package), remaining exposed packages on that deployment re-resolve
-   to capture newly unblocked cheaper upgrades. Already-paid shared targets are
-   piggybacked at 0 slots (single & multi-package compatible subsets).
-4. Strict Rule 3 / Rule 4 compliance & bounded latency:
-   Every committed move is verified against live prospective state; exact Rule-4
-   `rules.closing_set` closure runs whenever slots remain; all searches operate
-   under deterministic step budgets.
+   and exact incoming-boundary representative roots.
+2. Accepted-risk & revision awareness:
+   Excludes exposures accepted on the plan day (`accepted_until is not None`)
+   which carry weight 0 and are ignored by Rule 4; reads current amended
+   severities/ranges and incorporates exact Bayesian late-exploit hazard.
+3. Outcomes-driven Bayesian inference (`outcomes` from the last 14 days):
+   - Zero-leak duration-aware Bayesian HMM per team (`UP`, `D1..D5`) with
+     simultaneous-outage wave detection and probe utilization to deprioritize
+     temporarily unavailable teams while preserving 0-slot shared piggybacks
+     as free recovery probes.
+   - Exact per-deployment pending-late-scan posterior (`H_0` vs `H_pend(t_p)`)
+     preventing repeated slot waste on already-upgraded packages awaiting
+     delayed scans (`1..14` days) while respecting coverage changes.
+4. Unified multi-slot & shared-slot fleet consolidation, exact small-budget tail
+   knapsack, strict Rule 3 / Rule 4 compliance, and bounded 2-core latency.
 
 Stateless, deterministic, order-invariant, read-only on inputs, stdlib only.
 """
@@ -51,6 +46,17 @@ _CANDIDATES = 4
 _BUNDLE_NODES_PER_PAIR = 180
 _BUNDLE_TOTAL_NODES = 30_000
 _MAX_BUNDLE_DEPTH = 8
+
+# Stage 4 Bayesian outcomes & late-exploit parameters
+_LATE_SHARE = 0.08
+_FAIL_SHARE = 0.10
+_SECRET_EXPLOIT_SHARE = 0.20
+_P_NEED_EXP = 2.5
+_P_ENTER_QUIET = 0.003
+_P_ENTER_BASE = 0.006
+_P_ENTER_WAVE = 0.35
+_P_TEAM_FLOOR = 0.001
+_D_STAY = (0.985, 0.985, 0.95, 0.08, 0.50)
 
 _GAMMAS = tuple(_DISCOUNT ** dt for dt in range(_HORIZON))
 _SUM_GAMMAS = sum(_GAMMAS)
@@ -180,10 +186,275 @@ def _precompute_advisory_coeffs(day: int, advisories: dict) -> dict[str, tuple[f
         if age < 0:
             age = 0
         p = likelihood * 0.001
-        num = p * exp_fn(age * _INV_TAU)
-        p_post = num / (1.0 - p + num)
-        coeffs[aid] = (float(sev), 9.0 * sev * p_post)
+        p_rem = p * exp_fn(age * _INV_TAU)
+        p_not = (1.0 - p) + p_rem
+        if _SECRET_EXPLOIT_SHARE > 0.0 and age >= 1:
+            max_k = 6 if age > 6 else age - 1
+            p_hid = 0.0
+            for k in range(max_k + 1):
+                a_k = age - k
+                p_e = p * (exp_fn((a_k - 1) * _INV_TAU) - exp_fn(a_k * _INV_TAU))
+                p_hid += p_e * _SECRET_EXPLOIT_SHARE * (7 - k) / 7.0
+            denom = p_not + p_hid
+            p_already = p_hid / denom
+            p_future = p_rem / denom
+            coeffs[aid] = (sev * (1.0 + 9.0 * p_already), 9.0 * sev * p_future)
+        else:
+            p_post = p_rem / p_not
+            coeffs[aid] = (float(sev), 9.0 * sev * p_post)
     return coeffs
+
+
+def _infer_outcomes(
+    day: int,
+    deployments: dict,
+    outcomes: list[dict],
+    texts_by_ep: dict,
+    cover_masks: dict,
+) -> tuple[dict[str, float], dict[tuple[str, tuple[str, str]], tuple[float, int]]]:
+    """Infer team availability (Bayesian HMM) and pending late-scan probabilities (H0/Hpend)."""
+    if not outcomes:
+        return {}, {}
+
+    p_succ_up = 1.0 - _FAIL_SHARE
+    last_conf_day: dict[str, int] = {}
+    by_dep_ep_days: dict[tuple[str, tuple[str, str]], list[tuple[int, bool]]] = defaultdict(list)
+    by_dep_day_map: dict[tuple[str, int], dict[tuple[str, str], tuple[str, bool]]] = defaultdict(dict)
+    by_team_day_deps: dict[tuple[str, int], set[str]] = defaultdict(set)
+    teams_seen: set[str] = set()
+    min_day = day
+
+    for o in outcomes:
+        pday = o["day"]
+        if pday >= day or pday < day - 14:
+            continue
+        if pday < min_day:
+            min_day = pday
+        did = o["deployment_id"]
+        tid = o["team_id"]
+        ep = (o["ecosystem"], o["package"])
+        vtext = o["version"]
+        conf = bool(o["confirmed"])
+        teams_seen.add(tid)
+        if conf:
+            prev = last_conf_day.get(did, -1)
+            if pday > prev:
+                last_conf_day[did] = pday
+        by_dep_ep_days[(did, ep)].append((pday, conf))
+        # Deduplicate deterministically if identical (did, pday, ep) appears
+        prev_rec = by_dep_day_map[(did, pday)].get(ep)
+        if prev_rec is None or (conf and not prev_rec[1]) or (conf == prev_rec[1] and vtext > prev_rec[0]):
+            by_dep_day_map[(did, pday)][ep] = (vtext, conf)
+        by_team_day_deps[(tid, pday)].add(did)
+
+    if not teams_seen:
+        return {}, {}
+
+    by_dep_day: dict[tuple[str, int], list[tuple[tuple[str, str], str, bool]]] = {
+        k: [(ep, vt, cf) for ep, (vt, cf) in sorted(v.items())]
+        for k, v in by_dep_day_map.items()
+    }
+
+    max_conf_dep_ep: dict[tuple[str, tuple[str, str]], int] = {}
+    for key_de, recs in by_dep_ep_days.items():
+        mc = -1
+        for pday, conf in recs:
+            if conf and pday > mc:
+                mc = pday
+        if mc >= 0:
+            max_conf_dep_ep[key_de] = mc
+
+    first_unconf_after_conf_dep: dict[str, int] = {}
+    for (did, pday), items in by_dep_day.items():
+        if pday <= last_conf_day.get(did, -1):
+            continue
+        if all(not conf for _, _, conf in items):
+            prev = first_unconf_after_conf_dep.get(did)
+            if prev is None or pday < prev:
+                first_unconf_after_conf_dep[did] = pday
+
+    # Part A: Zero-leak duration-aware Bayesian HMM per team
+    team_day_ev: dict[tuple[str, int], tuple[bool, list[int], list[int]]] = {}
+    day_multi_fail_teams: dict[int, int] = defaultdict(int)
+    total_multi_fail_events = 0
+
+    for (tid, pday), dids in sorted(by_team_day_deps.items()):
+        has_unambig = False
+        fresh_fail_ks: list[int] = []
+        all_fail_ks: list[int] = []
+        for did in sorted(dids):
+            items = by_dep_day[(did, pday)]
+            dep_any_conf = False
+            for ep, _vt, conf in items:
+                if conf:
+                    dep_any_conf = True
+                    if max_conf_dep_ep.get((did, ep), -1) == pday:
+                        has_unambig = True
+            if not dep_any_conf:
+                k_i = len(items)
+                all_fail_ks.append(k_i)
+                first_u = first_unconf_after_conf_dep.get(did)
+                if first_u is None or first_u == pday:
+                    fresh_fail_ks.append(k_i)
+        team_day_ev[(tid, pday)] = (has_unambig, fresh_fail_ks, all_fail_ks)
+        if not has_unambig and len(fresh_fail_ks) >= 2:
+            day_multi_fail_teams[pday] += 1
+            total_multi_fail_events += 1
+
+    team_up_today: dict[str, float] = {}
+    team_up_hist: dict[tuple[str, int], float] = {}
+    s1, s2, s3, s4, s5 = _D_STAY
+
+    for tid in sorted(teams_seen):
+        st = [0.999, 0.0002, 0.0002, 0.0002, 0.0002, 0.0002]
+        prev_p_up = 0.999
+        for t in range(min_day, day):
+            if t > min_day:
+                pe = (
+                    _P_ENTER_WAVE
+                    if day_multi_fail_teams.get(t, 0) >= 2
+                    else (_P_ENTER_BASE if total_multi_fail_events >= 2 else _P_ENTER_QUIET)
+                )
+                u, d1, d2, d3, d4, d5 = st
+                st = [
+                    u * (1.0 - pe)
+                    + d1 * (1.0 - s1)
+                    + d2 * (1.0 - s2)
+                    + d3 * (1.0 - s3)
+                    + d4 * (1.0 - s4)
+                    + d5 * (1.0 - s5),
+                    u * pe,
+                    d1 * s1,
+                    d2 * s2,
+                    d3 * s3,
+                    d4 * s4 + d5 * s5,
+                ]
+
+            ev = team_day_ev.get((tid, t))
+            if ev is not None:
+                has_unambig, fresh_fail_ks, all_fail_ks = ev
+                if has_unambig:
+                    for i in range(1, 6):
+                        st[i] *= 1e-6
+                else:
+                    fail_ks = all_fail_ks if prev_p_up < 0.5 else fresh_fail_ks
+                    if fail_ks:
+                        age = day - t
+                        rem_frac = (15.0 - age) / 14.0 if age <= 14 else 0.0
+                        if rem_frac < 0.0:
+                            rem_frac = 0.0
+                        lik_up = 1.0
+                        for k_d in fail_ks:
+                            fk = _FAIL_SHARE ** k_d
+                            lik_up *= fk + (1.0 - fk) * _LATE_SHARE * rem_frac
+                        st[0] *= lik_up
+            tot = sum(st)
+            if tot > 0.0:
+                inv = 1.0 / tot
+                st = [x * inv for x in st]
+            prev_p_up = st[0]
+            team_up_hist[(tid, t)] = prev_p_up
+
+        u, d1, d2, d3, d4, d5 = st
+        p_up_now = (
+            u
+            + d1 * (1.0 - s1)
+            + d2 * (1.0 - s2)
+            + d3 * (1.0 - s3)
+            + d4 * (1.0 - s4)
+            + d5 * (1.0 - s5)
+        )
+        team_up_today[tid] = max(_P_TEAM_FLOOR, min(1.0, p_up_now))
+
+    # Part B: Exact Deployment Pending-Scan Posterior H_0 vs H_pend(t_p)
+    dep_ep_pending: dict[tuple[str, tuple[str, str]], tuple[float, int]] = {}
+    text_to_idx_cache: dict[tuple[str, str], dict[str, int]] = {}
+    unconf_days_by_dep: dict[str, list[tuple[int, list[tuple[tuple[str, str], str]]]]] = defaultdict(list)
+
+    for (did, pday), items in by_dep_day.items():
+        if pday <= last_conf_day.get(did, -1):
+            continue
+        unconf_items = [(ep, vt) for ep, vt, conf in items if not conf]
+        if unconf_items:
+            unconf_days_by_dep[did].append((pday, unconf_items))
+
+    for did in sorted(unconf_days_by_dep):
+        dep = deployments.get(did)
+        if dep is None:
+            continue
+        tid = dep.get("team_id")
+        day_list = unconf_days_by_dep[did]
+        day_list.sort(key=lambda x: x[0])
+        r = len(day_list)
+        q_day = []
+        k_day = []
+        for pday, items in day_list:
+            p_up = team_up_hist.get((tid, pday), 0.999)
+            q_day.append(1.0 - p_succ_up * p_up)
+            k_day.append(len(items))
+
+        prefix_fail = [1.0] * (r + 1)
+        for i in range(r):
+            prefix_fail[i + 1] = prefix_fail[i] * (q_day[i] ** k_day[i])
+        w_0 = prefix_fail[r]
+
+        w_p = [0.0] * r
+        for i in range(r):
+            age = day - day_list[i][0]
+            rem_frac = (15.0 - age) / 14.0 if age <= 14 else 0.0
+            if rem_frac <= 0.0:
+                continue
+            w_p[i] = prefix_fail[i] * (1.0 - (q_day[i] ** k_day[i])) * _LATE_SHARE * rem_frac
+
+        denom = w_0 + sum(w_p)
+        if denom <= 0.0:
+            continue
+
+        ep_attempts: dict[tuple[str, str], list[tuple[int, int]]] = defaultdict(list)
+        for i, (_pday, items) in enumerate(day_list):
+            for ep, vtext in items:
+                tmap = text_to_idx_cache.get(ep)
+                if tmap is None:
+                    tlist = texts_by_ep.get(ep, ())
+                    tmap = {t: idx for idx, t in enumerate(tlist)}
+                    text_to_idx_cache[ep] = tmap
+                tidx = tmap.get(vtext)
+                if tidx is None:
+                    continue
+                ep_attempts[ep].append((i, cover_masks[ep][tidx]))
+
+        for ep, att in sorted(ep_attempts.items()):
+            union_mask = 0
+            att_indices = []
+            for idx_i, tmask in att:
+                union_mask |= tmask
+                att_indices.append(idx_i)
+            att_set = set(att_indices)
+            num = w_0
+            for i in range(r):
+                wi = w_p[i]
+                if wi <= 0.0:
+                    continue
+                prob_ep_fail = 1.0
+                if i in att_set:
+                    ki = k_day[i]
+                    if ki <= 1:
+                        prob_ep_fail = 0.0
+                    else:
+                        qi = q_day[i]
+                        prob_ep_fail *= qi * (1.0 - (qi ** (ki - 1))) / (1.0 - (qi ** ki))
+                if prob_ep_fail > 0.0:
+                    for j in att_indices:
+                        if j > i:
+                            prob_ep_fail *= q_day[j]
+                num += wi * prob_ep_fail
+            p_need = num / denom
+            if p_need < 0.999:
+                if _P_NEED_EXP != 1.0:
+                    p_need = p_need ** _P_NEED_EXP
+                dep_ep_pending[(did, ep)] = (max(0.005, p_need), union_mask)
+
+    return team_up_today, dep_ep_pending
 
 
 def _build_w_vec_and_stats(
@@ -246,17 +517,46 @@ def _aggregate_exposures(
     adv_coeffs: dict[str, tuple[float, float]],
     closed_mask: int | None = None,
     aid_to_bit: dict[str, int] | None = None,
+    pending_info: tuple[float, int] | None = None,
 ) -> tuple[float, float, dict[int, float] | None, dict[int, float] | None]:
     sum_a = 0.0
     sum_b = 0.0
     cliff_a: dict[int, float] | None = None
     cliff_b: dict[int, float] | None = None
+    if closed_mask is None and pending_info is None:
+        for aid, fix_by_day in items:
+            a, b = adv_coeffs[aid]
+            if a == 0.0 and b == 0.0:
+                continue
+            ov_start = fix_by_day - day + 1
+            if ov_start <= 0:
+                sum_a += 5.0 * a
+                sum_b += 5.0 * b
+            elif ov_start >= _HORIZON:
+                sum_a += a
+                sum_b += b
+            else:
+                sum_a += a
+                sum_b += b
+                if cliff_a is None:
+                    cliff_a = {}
+                    cliff_b = {}
+                cliff_a[ov_start] = cliff_a.get(ov_start, 0.0) + 4.0 * a
+                cliff_b[ov_start] = cliff_b.get(ov_start, 0.0) + 4.0 * b
+        return sum_a, sum_b, cliff_a, cliff_b
+
+    p_need_val = pending_info[0] if pending_info is not None else 1.0
+    p_res_mask = pending_info[1] if pending_info is not None else -1
     for aid, fix_by_day in items:
-        if closed_mask is not None and not (closed_mask & aid_to_bit[aid]):
+        bit = aid_to_bit[aid]
+        if closed_mask is not None and not (closed_mask & bit):
             continue
         a, b = adv_coeffs[aid]
         if a == 0.0 and b == 0.0:
             continue
+        if pending_info is not None and not (p_res_mask & bit):
+            a *= p_need_val
+            b *= p_need_val
         ov_start = fix_by_day - day + 1
         if ov_start <= 0:
             sum_a += 5.0 * a
@@ -285,10 +585,11 @@ def _pair_stats_for_target(
     adv_coeffs: dict[str, tuple[float, float]],
     aid_to_bit: dict[str, int],
     open_items: list[tuple[str, int]],
+    pending_info: tuple[float, int] | None = None,
 ) -> tuple[list[float], float, float]:
     closed_mask = cur_mask & (~t_mask)
     sum_a, sum_b, cliff_a, cliff_b = _aggregate_exposures(
-        day, open_items, adv_coeffs, closed_mask, aid_to_bit
+        day, open_items, adv_coeffs, closed_mask, aid_to_bit, pending_info
     )
     opened_mask = t_mask & (~cur_mask)
     if opened_mask:
@@ -582,21 +883,16 @@ def _apply_moves_to_dep(
             mov.add(p)
 
 
-def plan(day, slots, deployments, releases, advisories, exposures, outcomes=()):
-    """Stage 4 adapter. Outcomes describe the preceding fourteen days."""
-    active = [e for e in exposures if e.get("accepted_until") is None]
-    return _stage_three(day, slots, deployments, releases, advisories, active)
-
-
-def _stage_three(
+def plan(
     day: int,
     slots: int,
     deployments: dict,
     releases: dict,
     advisories: dict,
     exposures: list,
+    outcomes: list = (),
 ) -> list[tuple[str, str, str, str]]:
-    """Compute allowed Stage 3 upgrades taking <= slots slots, obeying rules 3 and 4."""
+    """Compute allowed Stage 4 upgrades taking <= slots slots, obeying rules 3 and 4."""
     if slots <= 0 or not deployments:
         return []
 
@@ -630,6 +926,7 @@ def _stage_three(
     ) = _index_packages(day, releases, advisories)
     adv_coeffs = _precompute_advisory_coeffs(day, advisories)
     adv_ep = {aid: (adv["ecosystem"], adv["package"]) for aid, adv in advisories.items()}
+    team_up_today, dep_ep_pending = _infer_outcomes(day, deployments, outcomes, texts_by_ep, cover_masks)
 
     dep_win_mask: dict[str, int] = {}
     dep_elig_bits: dict[str, int] = {}
@@ -656,8 +953,12 @@ def _stage_three(
 
     exp_by_pair: dict[tuple[str, tuple[str, str]], list[tuple[str, int]]] = defaultdict(list)
     for e in exposures:
+        if e.get("accepted_until") is not None:
+            continue
         aid = e["advisory_id"]
-        exp_by_pair[(e["deployment_id"], adv_ep[aid])].append((aid, e["fix_by"]))
+        ep_a = adv_ep.get(aid)
+        if ep_a is not None:
+            exp_by_pair[(e["deployment_id"], ep_a)].append((aid, e["fix_by"]))
     for items in exp_by_pair.values():
         if len(items) > 1:
             items.sort()
@@ -712,7 +1013,10 @@ def _stage_three(
                     if cached is not None:
                         wv, dv, r7 = cached
                     else:
-                        sa, sb, ca, cb = _aggregate_exposures(day, open_items, adv_coeffs)
+                        pinfo = dep_ep_pending.get((did, ep))
+                        sa, sb, ca, cb = _aggregate_exposures(
+                            day, open_items, adv_coeffs, None, aid_to_bit, pinfo
+                        )
                         wv, dv, r7 = _build_w_vec_and_stats(crit, sa, sb, ca, cb)
                         pair_safe_stats[(did, ep)] = (wv, dv, r7)
                 else:
@@ -720,8 +1024,9 @@ def _stage_three(
                     for aid, _ in open_items:
                         cm |= aid_to_bit[aid]
                     ep_advs = advs_by_ep.get(ep, ())
+                    pinfo = dep_ep_pending.get((did, ep))
                     wv, dv, r7 = _pair_stats_for_target(
-                        day, crit, cm, t_mask, ep_advs, advisories, adv_coeffs, aid_to_bit, open_items
+                        day, crit, cm, t_mask, ep_advs, advisories, adv_coeffs, aid_to_bit, open_items, pinfo
                     )
                     eta = _earliest_pending_eta(day, t_mask, ep_advs, pending_pub_day) if pending_pub_day else None
                     if eta is not None and (min_eta is None or eta < min_eta):
@@ -743,6 +1048,12 @@ def _stage_three(
 
         if w_tot is None:
             w_tot = [0.0] * _HORIZON
+        elif team_up_today:
+            p_team = team_up_today.get(deployments[did].get("team_id"), 1.0)
+            if p_team < 1.0:
+                w_tot = [w * p_team for w in w_tot]
+                disc_tot *= p_team
+                r7_tot *= p_team
         return w_tot, disc_tot, r7_tot, min_eta
 
     def _ordered_repair_versions(
@@ -1179,7 +1490,8 @@ def _stage_three(
         wm = dep_win_mask[did]
 
         if s_idx >= next_idx:
-            sa, sb, ca, cb = _aggregate_exposures(day, open_items, adv_coeffs)
+            pinfo = dep_ep_pending.get((did, ep))
+            sa, sb, ca, cb = _aggregate_exposures(day, open_items, adv_coeffs, None, aid_to_bit, pinfo)
             w_vec, disc_val, r7 = _build_w_vec_and_stats(crit, sa, sb, ca, cb)
             if in_today:
                 pair_safe_stats[(did, ep)] = (w_vec, disc_val, r7)
@@ -1192,8 +1504,9 @@ def _stage_three(
             if (cm & (~nm)) == 0:
                 continue
             ep_advs = advs_by_ep.get(ep, ())
+            pinfo = dep_ep_pending.get((did, ep))
             w_vec, disc_val, r7 = _pair_stats_for_target(
-                day, crit, cm, nm, ep_advs, advisories, adv_coeffs, aid_to_bit, open_items
+                day, crit, cm, nm, ep_advs, advisories, adv_coeffs, aid_to_bit, open_items, pinfo
             )
             pend_eta = _earliest_pending_eta(day, nm, ep_advs, pending_pub_day) if pending_pub_day else None
         else:
@@ -1227,14 +1540,15 @@ def _stage_three(
                                 est_k += 1
                                 break
 
+        p_team_rate = team_up_today.get(dep.get("team_id"), 1.0) if (in_today and team_up_today) else 1.0
         if ep[0] == "plain":
             if pend_eta is None and r7 > 0.0:
-                per_slot = r7 / est_k
+                per_slot = (r7 * p_team_rate) / est_k
                 for _ in range(est_k):
                     clean_rates.append(per_slot)
         else:
             if pend_eta is None and r7 > 0.0:
-                shared_fleet_clean[ep].append((wm, r7, est_k))
+                shared_fleet_clean[ep].append((wm, r7 * p_team_rate, est_k))
             if not in_today and (eb & ~1):
                 shared_other_by_ep[ep].append((w_vec, eb))
 
@@ -2111,7 +2425,10 @@ def _stage_three(
                 target_k = keys[s_idx]
                 if has_needs and _first_broken_fast(running, {ep: target_k}, needs, rev) is not None:
                     continue
-                score = crit * wait * pkg_installs[ep] * (n - next_idx)
+                p_team_p = team_up_today.get(deployments[did].get("team_id"), 1.0) if team_up_today else 1.0
+                pinfo_p = dep_ep_pending.get((did, ep))
+                p_need_p = pinfo_p[0] if pinfo_p is not None else 1.0
+                score = crit * wait * pkg_installs[ep] * (n - next_idx) * p_team_p * p_need_p
                 if ep[0] == "plain":
                     plain_proactive.append((score, did, ep, target_k))
                 else:
