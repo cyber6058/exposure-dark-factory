@@ -65,7 +65,10 @@ def dispatch(store, method, url, headers, raw):
     with store.lock:
         if method == "GET" and path == "/_test/export":
             return 200, encode(store.state.export())
-        return protected(store, method, path, query, headers, raw)
+        status, payload = protected(store, method, path, query, headers, raw)
+    # A saved reply owns immutable references. Expand once without blocking
+    # unrelated reads and writes, even if another request resets the fleet.
+    return status, payload if isinstance(payload, bytes) else payload.wire()
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -61,10 +61,12 @@ class Fleet:
         if did not in self.owners or (team is not None and self.owners[did] != team):
             missing()
 
-    def deployment(self, did):
+    def deployment(self, did, package_ref=None):
         dep = self.deployments[did]
-        items = [dict(ecosystem=e, package=p, version=v)
-                 for (e, p), v in sorted(self.scan_text[did].items())]
+        items = package_ref
+        if items is None:
+            items = [dict(ecosystem=e, package=p, version=v)
+                     for (e, p), v in sorted(self.scan_text[did].items())]
         return {"deployment": dict(criticality=dep["criticality"], windows=dep["windows"],
                                    deployment_id=did, team_id=self.owners[did],
                                    last_scan_day=self.last_scans[did], packages=items)}
@@ -132,11 +134,15 @@ class Fleet:
                                        if contains(self.advisories[aid]["ranges"], version))
         return cache[version]
 
-    def _scan(self, did, body):
-        texts = {identity(x): x["version"] for x in body["packages"]}
-        new = {pkg: parse(pkg[0], text) for pkg, text in texts.items()}
+    def _scan(self, did, body, scan):
+        if scan is None:
+            texts = {identity(x): x["version"] for x in body["packages"]}
+            new = {pkg: parse(pkg[0], text) for pkg, text in texts.items()}
+        else:
+            texts, new = scan.texts, scan.versions
         previous = self.deployments[did]["packages"]
-        changed = [p for p in new.keys() | previous.keys() if new.get(p) != previous.get(p)]
+        changed = [] if new == previous else [
+            p for p in new.keys() | previous.keys() if new.get(p) != previous.get(p)]
         for pkg in changed:
             if pkg in new and new[pkg] not in self.catalog.get(pkg, {}):
                 conflict("unknown_release")
@@ -283,7 +289,8 @@ class Fleet:
         self.package_fixes.pop(pkg, None)
         return dict(body, ecosystem=pkg[0], version=text)
 
-    def apply(self, action, target, body, replay=False, recorded_plan=None, team=None, legacy=False):
+    def apply(self, action, target, body, replay=False, recorded_plan=None, team=None,
+              legacy=False, scan=None):
         """Check the state before modifying it. Replay skips the planner and response assembly."""
         day = body["day"]
         if day < self.day:
@@ -311,11 +318,11 @@ class Fleet:
             result = self.advisory(target)
         elif action in ("scans", "changes"):
             if action == "scans":
-                self._scan(target, body)
+                self._scan(target, body, scan)
             else:
                 self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
             if not replay:
-                result = self.deployment(target)
+                result = self.deployment(target, scan.index if scan else None)
         elif action == "plans":
             if day in self.planned:
                 conflict("already_planned")
