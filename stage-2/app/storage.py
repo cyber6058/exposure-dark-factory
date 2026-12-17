@@ -61,6 +61,11 @@ class Projection:
         return dict(format=FORMAT, digest=hashlib.sha256(data).hexdigest(),
                     journal=base64.b64encode(data).decode("ascii"))
 
+    def reply(self, status, response, compact):
+        if compact:
+            response = encode({"plan": self.fleet.expand_plan(json.loads(response)["plan"])})
+        return status, response
+
     def restore(self, record, validate, source=FORMAT):
         metadata, raw, response = record.split(b"\t")
         header = json.loads(metadata)
@@ -99,7 +104,8 @@ class Projection:
             action = path.rsplit("/", 1)[1]
             target = path.split("/")[2] if path.count("/") == 3 else None
             self.fleet.apply(action, target, body, replay=True, team=team)
-        self.keys[caller, key] = fingerprint(path, raw), status, response
+        compact = not legacy and path == "/plans" and status == 201
+        self.keys[caller, key] = fingerprint(path, raw), status, response, compact
         self.append(record)
 
 
@@ -160,7 +166,7 @@ class Journal:
         if prior is not None:
             if identity != prior[0]:
                 conflict("idempotency_key_reuse")
-            return prior[1], prior[2]
+            return state.reply(*prior[1:])
 
         # Readers also hold the lock. No one sees a speculative mutation, and
         # any failed commit rebuilds the projection from the durable log.
@@ -171,9 +177,10 @@ class Journal:
             record = b"\t".join((header, raw, response))
             with self.db:
                 self.db.execute("INSERT INTO events(record) VALUES (?)", (record,))
-            state.keys[caller, key] = identity, status, response
+            compact = action == "plans" and status == 201
+            state.keys[caller, key] = identity, status, response, compact
             state.append(record)
-            return status, response
+            return state.reply(status, response, compact)
         except Exception:
             self.state = self.load()
             raise

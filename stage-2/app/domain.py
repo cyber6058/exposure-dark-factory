@@ -3,7 +3,7 @@ from bisect import bisect_right, insort
 from collections import defaultdict
 
 from . import planner
-from .baseline_planner import contains, last_fix, guard, eligible, slot
+from .baseline_planner import contains, last_fix, guard, eligible
 from .validation import Fault, check
 from .versions import parse
 
@@ -41,6 +41,10 @@ class Fleet:
         self.range_text = {}
         # Scans may name withdrawn releases. Only active targets go to the planner.
         self.catalog = defaultdict(dict)
+        # Deployment positions and release ordinals never change within a journal.
+        self.dep_number = {did: i for i, did in enumerate(self.sorted_ids)}
+        self.release_rows = []
+        self.release_number = {}
         self.yanked = set()
         self.releases = defaultdict(list)
         self.advisories = {}
@@ -199,28 +203,48 @@ class Fleet:
                                            for aid in self._affected(pkg, current) & fixes.keys())
         return answers[current]
 
+    def _pack(self, did, pkg, text):
+        return self.release_number[pkg, text] * len(self.sorted_ids) + self.dep_number[did]
+
+    def expand_plan(self, plan):
+        """Resolve compact retry records, independent of subsequent yanks and scans."""
+        rows = []
+        for ref in plan["upgrades"]:
+            release, dep = divmod(ref, len(self.sorted_ids))
+            (eco, pkg), _, text = self.release_rows[release]
+            rows.append(dict(deployment_id=self.sorted_ids[dep], ecosystem=eco,
+                             package=pkg, version=text))
+        return dict(plan, upgrades=rows)
+
     def _verify_upgrades(self, day, slots, recorded, legacy):
-        """Check decisions against the fleet as it stood on the recorded day."""
+        """Validate references at the historical instant before accepting the plan."""
         upgrades = recorded["plan"]["upgrades"]
         check(type(upgrades) is list)
-        used, paid = set(), set()
+        count = len(self.sorted_ids)
+        allowed = [self.deployments[did]["packages"] if eligible(self.deployments[did], day)
+                   else {} for did in self.sorted_ids]
+        used = [set() for _ in self.sorted_ids]
+        paid = set()
         for item in upgrades:
-            check(type(item) is dict and len(item) == (3 if legacy else 4))
-            check(("ecosystem" in item) != legacy)
-            did, pkg = item["deployment_id"], identity(item)
-            dep = self.deployments[did]
-            check(eligible(dep, day) and (did, pkg) not in used)
-            target = parse(pkg[0], item["version"])
-            check(target > dep["packages"][pkg] and (pkg, target) not in self.yanked)
-            check(self.catalog[pkg][target] == item["version"])
-            used.add((did, pkg))
-            paid.add(slot(did, pkg, target))
+            if legacy:
+                check(type(item) is dict and len(item) == 3)
+                ref = self._pack(item["deployment_id"], ("plain", item["package"]), item["version"])
+            else:
+                ref = item
+            check(type(ref) is int and ref >= 0 and count)
+            release, dep = divmod(ref, count)
+            pkg, target, _ = self.release_rows[release]
+            check(release not in self.yanked and target > allowed[dep][pkg] and pkg not in used[dep])
+            used[dep].add(pkg)
+            # Nonnegative release ordinals pay once per shared target. Plain
+            # upgrades occupy their own disjoint namespace of negative IDs.
+            paid.add(release if pkg[0] != "plain" else -1 - ref)
         check(len(paid) <= slots)
         if len(paid) < slots:
-            for did, dep in self.deployments.items():
-                if eligible(dep, day) and self.open[did]:
-                    for pkg, current in dep["packages"].items():
-                        check((did, pkg) in used or not self._has_fix(pkg, current))
+            for i, packages in enumerate(allowed):
+                if self.open[self.sorted_ids[i]]:
+                    for pkg, current in packages.items():
+                        check(pkg in used[i] or not self._has_fix(pkg, current))
         return upgrades
 
     def _upgrades(self, day, slots):
@@ -232,7 +256,7 @@ class Fleet:
         exposures = [self.open[did][aid] for did in self.sorted_ids
                      for aid in self._ordered(did)]
         args = day, slots, self.deployments, self.releases, self.advisories, exposures
-        return [dict(deployment_id=did, ecosystem=eco, package=pkg, version=text)
+        return [self._pack(did, (eco, pkg), text)
                 for did, eco, pkg, text in guard(planner.plan(*args), *args)]
 
     def _release(self, body, yank):
@@ -241,15 +265,18 @@ class Fleet:
         if yank:
             if key not in self.catalog.get(pkg, {}):
                 conflict("unknown_release")
-            if (pkg, key) in self.yanked:
-                conflict("already_yanked")
             text = self.catalog[pkg][key]
+            number = self.release_number[pkg, text]
+            if number in self.yanked:
+                conflict("already_yanked")
             self.releases[pkg].remove((key, text))
-            self.yanked.add((pkg, key))
+            self.yanked.add(number)
         else:
             if key in self.catalog[pkg]:
                 conflict("already_released")
             text = body["version"]
+            self.release_number[pkg, text] = len(self.release_rows)
+            self.release_rows.append((pkg, key, text))
             self.catalog[pkg][key] = text
             insort(self.releases[pkg], (key, text))
         self.fixable.pop(pkg, None)
