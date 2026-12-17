@@ -597,8 +597,12 @@ def plan(
 
     # Proactive hygiene on remaining spare slots: advance stale packages to the newest
     # completely safe release (zero open exposures introduced), prioritizing critical,
-    # infrequent-window deployments and widely installed packages.
-    if len(selected) < slots:
+    # infrequent-window deployments and widely installed packages. Only run when the
+    # feed has published at least one bounded-fix advisory and only target packages
+    # whose newest release is itself completely safe.
+    if len(selected) < slots and any(
+        hi is not None for adv in advisories.values() for _, hi in adv["ranges"]
+    ):
         pkg_installs: dict[str, int] = defaultdict(int)
         for dep in deployments.values():
             for pkg in dep["packages"]:
@@ -621,14 +625,17 @@ def plan(
                 pair = (did, pkg)
                 if pair in used or pair in exp_by_pair:
                     continue
+                vers = releases.get(pkg)
+                if not vers:
+                    continue
                 s_idx = safe_latest_idx.get(pkg, -1)
-                if s_idx < 0:
+                if s_idx != len(vers) - 1:
                     continue
                 cur_idx = ver_to_idx[pkg][cur_v]
                 if s_idx <= cur_idx:
                     continue
                 score = crit * wait * pkg_installs[pkg] * (s_idx - cur_idx)
-                proactive.append((score, did, pkg, releases[pkg][s_idx]))
+                proactive.append((score, did, pkg, vers[s_idx]))
 
         if proactive:
             proactive.sort(key=lambda x: (-x[0], x[1], x[2]))
