@@ -41,6 +41,7 @@ class Fleet:
         self.releases = defaultdict(list)
         self.advisories = {}
         self.by_package = defaultdict(list)
+        self.affected = defaultdict(dict)
         self.open = {did: {} for did in self.owners}
         self.planned = set()
         self._summary = None
@@ -97,13 +98,19 @@ class Fleet:
                                  exploited_open=exploited, risk=risk)
         return self._summary
 
-    def _reconcile(self, did, aid, version, day):
-        adv, opened = self.advisories[aid], self.open[did]
-        if version is None or not contains(adv["ranges"], version):
-            opened.pop(aid, None)
-        elif aid not in opened:
-            opened[aid] = dict(deployment_id=did, advisory_id=aid, opened_day=day,
-                               fix_by=day + grace(adv["severity"]))
+    def _open(self, did, aid, day):
+        deadline = day + grace(self.advisories[aid]["severity"])
+        self.open[did][aid] = dict(deployment_id=did, advisory_id=aid, opened_day=day,
+                                   fix_by=deadline)
+
+    def _affected(self, pkg, version):
+        if version is None or pkg not in self.by_package:
+            return frozenset()
+        cache = self.affected[pkg]
+        if version not in cache:
+            cache[version] = frozenset(aid for aid in self.by_package[pkg]
+                                       if contains(self.advisories[aid]["ranges"], version))
+        return cache[version]
 
     def _scan(self, did, body):
         new = {x["package"]: parse_version(x["version"]) for x in body["packages"]}
@@ -116,8 +123,12 @@ class Fleet:
                 if index == len(versions) or versions[index] != new[pkg]:
                     conflict("unknown_release")
         for pkg in changed:
-            for aid in self.by_package.get(pkg, ()):
-                self._reconcile(did, aid, new.get(pkg), body["day"])
+            before = self._affected(pkg, previous.get(pkg))
+            after = self._affected(pkg, new.get(pkg))
+            for aid in before - after:
+                del self.open[did][aid]
+            for aid in after - before:
+                self._open(did, aid, body["day"])
         self.deployments[did]["packages"] = new
         self.last_scans[did] = body["day"]
 
@@ -131,9 +142,10 @@ class Fleet:
                                     likelihood=body["likelihood"], published_day=body["day"],
                                     exploited_day=None)
         self.by_package[pkg].append(aid)
+        self.affected.pop(pkg, None)
         for did, dep in self.deployments.items():
-            if pkg in dep["packages"]:
-                self._reconcile(did, aid, dep["packages"][pkg], body["day"])
+            if pkg in dep["packages"] and contains(ranges, dep["packages"][pkg]):
+                self._open(did, aid, body["day"])
 
     def _rotate(self, body):
         caller = body.get("role", "team"), body.get("team_id")
