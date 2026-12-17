@@ -22,6 +22,22 @@ def first_fix(versions, current, ranges):
     return None
 
 
+def last_fix(versions, ranges):
+    """Newest release outside the union. Jump back over each covering range."""
+    end = len(versions)
+    while end:
+        candidate = versions[end - 1]
+        for lo, hi in ranges:
+            if (lo is None or lo <= candidate) and (hi is None or candidate < hi):
+                if lo is None:
+                    return None
+                end = bisect_left(versions, lo, 0, end)
+                break
+        else:
+            return candidate
+    return None
+
+
 def candidates(day, deployments, releases, advisories, exposures, selected):
     # Cache by advisory and installed version, shared across deployments.
     targets = {}
@@ -78,9 +94,28 @@ def guard(proposed, day, slots, deployments, releases, advisories, exposures):
         selected.setdefault((did, package), (did, package, version))
         if len(selected) == slots:
             return list(selected.values())
-    for _, did, _, package, version in candidates(
-            day, deployments, releases, advisories, exposures, selected):
-        selected[did, package] = did, package, version
+    # Rule 4 requires any allowed closing upgrade. A released fix exists
+    # beyond the installed version exactly when the last fix is newer.
+    fixes = {}
+    for aid, adv in advisories.items():
+        package = adv["package"]
+        target = last_fix(releases.get(package, ()), adv["ranges"])
+        if target is not None:
+            fixes[aid] = package, target
+    if not fixes:
+        return list(selected.values())
+    for exposure in exposures:
+        fix = fixes.get(exposure["advisory_id"])
+        if fix is None:
+            continue
+        package, target = fix
+        did = exposure["deployment_id"]
+        if (did, package) in selected:
+            continue
+        dep = deployments[did]
+        if day % 7 not in dep["windows"] or target <= dep["packages"][package]:
+            continue
+        selected[did, package] = did, package, target
         if len(selected) == slots:
             break
     return list(selected.values())

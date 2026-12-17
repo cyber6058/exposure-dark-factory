@@ -4,7 +4,7 @@ from collections import defaultdict
 from functools import lru_cache
 
 from . import planner
-from .baseline_planner import contains, first_fix, guard
+from .baseline_planner import contains, last_fix, guard
 from .validation import Fault, check, parse_version
 
 
@@ -42,7 +42,7 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(list)
         self.affected = defaultdict(dict)
-        self.fixable = defaultdict(dict)
+        self.fixable = {}
         self.package_fixes = defaultdict(dict)
         self.open = {did: {} for did in self.owners}
         self.planned = set()
@@ -145,6 +145,7 @@ class Fleet:
                                     exploited_day=None)
         self.by_package[pkg].append(aid)
         self.affected.pop(pkg, None)
+        self.fixable.pop(pkg, None)
         self.package_fixes.pop(pkg, None)
         for did, dep in self.deployments.items():
             if pkg in dep["packages"] and contains(ranges, dep["packages"][pkg]):
@@ -168,17 +169,17 @@ class Fleet:
         answers = self.package_fixes[pkg]
         if current not in answers:
             versions = self.releases[pkg]
-            memo = self.fixable[pkg]
             answers[current] = False
-            if versions[-1] > current:
-                for aid in self._affected(pkg, current):
-                    key = aid, current
-                    if key not in memo:
-                        ranges = self.advisories[aid]["ranges"]
-                        memo[key] = first_fix(versions, current, ranges) is not None
-                    if memo[key]:
-                        answers[current] = True
-                        break
+            if versions[-1] > current and pkg in self.by_package:
+                if pkg not in self.fixable:
+                    self.fixable[pkg] = {
+                        aid: target for aid in self.by_package[pkg]
+                        if (target := last_fix(versions, self.advisories[aid]["ranges"])) is not None
+                    }
+                fixes = self.fixable[pkg]
+                if fixes:
+                    answers[current] = any(fixes[aid] > current
+                                           for aid in self._affected(pkg, current) & fixes.keys())
         return answers[current]
 
     def _verify_upgrades(self, day, slots, recorded):
