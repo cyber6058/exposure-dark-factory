@@ -2,10 +2,9 @@
 
 Principles:
 1. Target-version dominance (exact per-package bitmasks):
-   For each (deployment, package), select the newest strictly-newer released version
-   that minimizes residual discounted risk across all advisories of that package
-   (closing multiple open exposures in one slot, avoiding stepping into other
-   advisories, and maximizing protection against future already-fixed advisories).
+   Prefer safe and dominant releases. For incomparable versions, shortlist by
+   current risk and evaluate discounted benefit within a fixed work budget.
+   Use the section 14 policy for pairs beyond that budget.
 2. Multi-day risk forecasting (exact overdue 5x cliff + Bayesian exploit hazard):
    Model each exposure's expected daily weight over a rolling horizon H using:
      - exact deterministic 5x overdue transition at t > fix_by
@@ -36,6 +35,10 @@ from __future__ import annotations
 import bisect
 import math
 from collections import defaultdict
+from itertools import accumulate
+from operator import xor
+
+from .baseline_planner import first_fix
 
 _HORIZON = 21
 _DISCOUNT = 0.96
@@ -44,6 +47,8 @@ _INV_TAU = -1.0 / _TAU
 _MAX_AGE_EXP = 7000  # exp(-700) == 0.0 in IEEE-754; prevents int->float overflow on huge days
 _PENDING_MAX_AGE = 5
 _WEEK_SLOTS_MULT = 5.5
+_CANDIDATES = 4
+_EVALUATION_STEPS = 60_000
 
 _GAMMAS = tuple(_DISCOUNT ** dt for dt in range(_HORIZON))
 _DECAYS = tuple(1.0 - math.exp(-dt / _TAU) for dt in range(_HORIZON))
@@ -80,7 +85,9 @@ def _index_packages(day: int, releases: dict, advisories: dict):
             ver_to_idx[pkg] = {}
             continue
         ver_to_idx[pkg] = {v: i for i, v in enumerate(vers)}
-        masks = [0] * n
+        # Toggle at merged interval boundaries so even long, overlapping
+        # ranges only cost two updates per disjoint run, then one prefix scan.
+        changes = [0] * (n + 1)
         pkg_advs = advs_by_pkg.get(pkg)
         newest = vers[-1]
         if pkg_advs:
@@ -89,15 +96,23 @@ def _index_packages(day: int, releases: dict, advisories: dict):
                 aid_to_bit[aid] = bit
                 adv = advisories[aid]
                 pending = False
+                intervals = []
                 for lo, hi in adv["ranges"]:
                     i0 = 0 if lo is None else bisect.bisect_left(vers, lo)
                     i1 = n if hi is None else bisect.bisect_left(vers, hi)
-                    for idx in range(i0, i1):
-                        masks[idx] |= bit
+                    if i0 < i1:
+                        intervals.append((i0, i1))
                     if hi is not None and hi > newest:
                         pending = True
+                end = -1
+                for start, stop in sorted(intervals):
+                    if stop > end:
+                        changes[max(end, start)] ^= bit
+                        changes[stop] ^= bit
+                        end = stop
                 if pending and (day - adv["published_day"]) <= _PENDING_MAX_AGE:
                     pending_pub_day[aid] = adv["published_day"]
+        masks = list(accumulate(changes[:-1], xor))
         cover_masks[pkg] = masks
 
         s_idx = -1
@@ -242,6 +257,46 @@ def _aggregate_exposures(
     return sum_a, sum_b, cliff_a, cliff_b
 
 
+def _rank_masks(masks, aids, coeffs):
+    """Net weight closed is installed weight minus target weight, before overdue.
+
+    For a fixed installed mask, each distinct target mask uniquely determines
+    (closed, opened). Keep the newest release for each such outcome. Compute
+    weight by changes between adjacent masks, not by scanning every advisory.
+    """
+    previous = weight = 0
+    latest = {}
+    for idx, mask in enumerate(masks):
+        delta = mask ^ previous
+        while delta:
+            bit = delta & -delta
+            severity = coeffs[aids[bit.bit_length() - 1]][0]
+            weight += severity if mask & bit else -severity
+            delta ^= bit
+        latest[mask] = (weight, -idx)
+        previous = mask
+    return sorted(latest, key=latest.get), latest
+
+
+def _reference_choice(day, pkg, current, items, releases, advisories, bits, closable):
+    """Best section 14 exposure for this pair. Items are sorted by advisory id."""
+    best = -1
+    chosen = None
+    for aid, due in items:
+        if not closable & bits[aid]:
+            continue
+        adv = advisories[aid]
+        weight = adv["severity"] * (10 if adv["exploited_day"] is not None else 1)
+        if day > due:
+            weight *= 5
+        if weight > best:
+            best, chosen = weight, aid
+    if chosen is None:
+        return None
+    target = first_fix(releases[pkg], current, advisories[chosen]["ranges"])
+    return best, chosen, target
+
+
 def _select_general_target(
     day: int,
     crit: int,
@@ -254,17 +309,10 @@ def _select_general_target(
     aid_to_bit: dict[str, int],
     pending_pub_day: dict[str, int],
     open_items: list[tuple[str, int]],
+    candidates: list[tuple[int, int]],
 ) -> tuple[tuple[int, int, int] | None, list[float] | None, int | None, float]:
-    """Evaluate distinct cover masks > cur_idx when neither safe_latest nor newest_dom applies."""
-    n = len(vers)
-    mask_to_latest: dict[int, int] = {}
-    for idx in range(cur_idx + 1, n):
-        mask_to_latest[masks[idx]] = idx
-
+    """Score the bounded shortlist with deployment-specific deadlines."""
     cur_mask = masks[cur_idx]
-    open_mask = 0
-    for aid, _ in open_items:
-        open_mask |= aid_to_bit[aid]
 
     gammas = _GAMMAS
     best_val = -1e30
@@ -272,10 +320,8 @@ def _select_general_target(
     best_vec: list[float] | None = None
     best_eta: int | None = None
 
-    for m, idx in mask_to_latest.items():
-        closed_mask = open_mask & (~m)
-        if closed_mask == 0:
-            continue
+    for m, idx in candidates:
+        closed_mask = cur_mask & (~m)
 
         sum_a, sum_b, cliff_a, cliff_b = _aggregate_exposures(
             day, open_items, adv_coeffs, closed_mask, aid_to_bit
@@ -317,7 +363,7 @@ def _select_general_target(
             best_val = val
             best_ver = vers[idx]
             best_vec = vec
-            best_eta = _earliest_pending_eta(day, m, pkg_advs, pending_pub_day)
+            best_eta = _earliest_pending_eta(day, m, pkg_advs, pending_pub_day) if pending_pub_day else None
 
     return best_ver, best_vec, best_eta, best_val
 
@@ -356,8 +402,15 @@ def plan(
     today_jobs = []
     clean_rates: list[float] = []
     fallback_closers: list[tuple[float, str, str, tuple[int, int, int]]] = []
+    ranked = {}
+    shortlists = {}
+    decisions = {}
+    suffixes = {}
+    reference = []
+    remaining = _EVALUATION_STEPS
 
-    for (did, pkg), open_items in exp_by_pair.items():
+    # Budget order must not depend on scan, exposure or dictionary order.
+    for (did, pkg), open_items in sorted(exp_by_pair.items()):
         if len(open_items) > 1:
             open_items.sort()
         dep = deployments[did]
@@ -406,20 +459,54 @@ def plan(
                 day, newest_mask, advs_by_pkg.get(pkg, ()), pending_pub_day
             )
         else:
-            # General path: regression or disjoint-range tradeoffs
-            target, w_vec, pend_eta, disc_val = _select_general_target(
-                day,
-                crit,
-                cur_idx,
-                vers,
-                cover_masks[pkg],
-                advs_by_pkg.get(pkg, ()),
-                advisories,
-                adv_coeffs,
-                aid_to_bit,
-                pending_pub_day,
-                open_items,
-            )
+            masks = cover_masks[pkg]
+            key = pkg, cur_idx
+            if remaining and key not in shortlists:
+                if pkg not in ranked:
+                    ranked[pkg] = _rank_masks(masks, advs_by_pkg[pkg], adv_coeffs)
+                order, latest = ranked[pkg]
+                options = []
+                for mask in order:
+                    remaining -= 1
+                    idx = -latest[mask][1]
+                    if idx > cur_idx and masks[cur_idx] & ~mask:
+                        options.append((mask, idx))
+                    if len(options) == _CANDIDATES or not remaining:
+                        break
+                shortlists[key] = options
+
+            if remaining:
+                options = shortlists[key]
+                if not options:
+                    continue
+                decision = key, crit, tuple(open_items)
+                if decision not in decisions:
+                    # Charge the horizon and an upper bound on advisory visits.
+                    steps = len(options) * (_HORIZON + len(open_items) + len(advs_by_pkg[pkg]))
+                    remaining = max(0, remaining - steps)
+                    if remaining:
+                        decisions[decision] = _select_general_target(
+                            day, crit, cur_idx, vers, masks, advs_by_pkg[pkg], advisories,
+                            adv_coeffs, aid_to_bit, pending_pub_day, open_items, options,
+                        )
+            if not remaining:
+                if in_today:
+                    # A bit in the suffix intersection is affected at every
+                    # newer release. All other currently set bits are closable.
+                    if pkg not in suffixes:
+                        suffix = masks.copy()
+                        for j in range(n - 2, -1, -1):
+                            suffix[j] &= suffix[j + 1]
+                        suffixes[pkg] = suffix
+                    closable = masks[cur_idx] & ~suffixes[pkg][cur_idx + 1]
+                    if closable:
+                        choice = _reference_choice(day, pkg, cur_v, open_items, releases,
+                                                   advisories, aid_to_bit, closable)
+                        if choice:
+                            weight, aid, target = choice
+                            reference.append((-crit * weight, did, aid, pkg, target))
+                continue
+            target, w_vec, pend_eta, disc_val = decisions[decision]
             if target is None or w_vec is None:
                 continue
 
@@ -501,6 +588,12 @@ def plan(
             selected.append((did, pkg, target))
             if len(selected) == slots:
                 return selected
+
+    for _, did, _, pkg, target in sorted(reference):
+        used.add((did, pkg))
+        selected.append((did, pkg, target))
+        if len(selected) == slots:
+            return selected
 
     # Proactive hygiene on remaining spare slots: advance stale packages to the newest
     # completely safe release (zero open exposures introduced), prioritizing critical,
