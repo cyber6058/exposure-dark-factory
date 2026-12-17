@@ -22,10 +22,10 @@ def fingerprint(path, raw):
     return path, hashlib.sha256(raw).digest()
 
 
-def execute(fleet, action, target, body):
+def execute(fleet, action, target, body, recorded_plan=None):
     """Use the same domain transitions and response bytes for live and imported requests."""
     try:
-        status, answer = fleet.apply(action, target, body)
+        status, answer = fleet.apply(action, target, body, recorded_plan=recorded_plan)
     except Fault as exc:
         status, answer = exc.response()
     return status, encode(answer)
@@ -64,7 +64,12 @@ class Projection:
             check(metadata == encode([role, key, path, status]) and raw == encode(body))
             action, target = validation.resolve(self.fleet, "POST", path, role)
             validation.mutation(action, body)
-            check((status, response) == execute(self.fleet, action, target, body))
+            check(status in (200, 201, 404, 409))
+            recorded_plan = None
+            if action == "plans":
+                recorded_plan = json.loads(response)
+                check(type(recorded_plan) is dict)
+            check((status, response) == execute(self.fleet, action, target, body, recorded_plan))
         elif status < 400:
             # On startup these are already committed, validated rows. Skip
             # generating historical plans and responses during crash recovery.

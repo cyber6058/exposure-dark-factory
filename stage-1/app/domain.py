@@ -4,8 +4,8 @@ from collections import defaultdict
 from functools import lru_cache
 
 from . import planner
-from .baseline_planner import contains, guard
-from .validation import Fault, parse_version
+from .baseline_planner import contains, first_fix, guard
+from .validation import Fault, check, parse_version
 
 
 @lru_cache(maxsize=8192)
@@ -42,6 +42,8 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(list)
         self.affected = defaultdict(dict)
+        self.fixable = defaultdict(dict)
+        self.package_fixes = defaultdict(dict)
         self.open = {did: {} for did in self.owners}
         self.planned = set()
         self._summary = None
@@ -143,6 +145,7 @@ class Fleet:
                                     exploited_day=None)
         self.by_package[pkg].append(aid)
         self.affected.pop(pkg, None)
+        self.package_fixes.pop(pkg, None)
         for did, dep in self.deployments.items():
             if pkg in dep["packages"] and contains(ranges, dep["packages"][pkg]):
                 self._open(did, aid, body["day"])
@@ -160,18 +163,61 @@ class Fleet:
         self.used.add(token)
         return {"token": {k: v for k, v in body.items() if k != "token"}}
 
+    def _has_fix(self, pkg, current):
+        """A released target can close any one of the currently matching advisories."""
+        answers = self.package_fixes[pkg]
+        if current not in answers:
+            versions = self.releases[pkg]
+            memo = self.fixable[pkg]
+            answers[current] = False
+            if versions[-1] > current:
+                for aid in self._affected(pkg, current):
+                    key = aid, current
+                    if key not in memo:
+                        ranges = self.advisories[aid]["ranges"]
+                        memo[key] = first_fix(versions, current, ranges) is not None
+                    if memo[key]:
+                        answers[current] = True
+                        break
+        return answers[current]
+
+    def _verify_upgrades(self, day, slots, recorded):
+        """Check a recorded decision against the fleet at that point in the journal."""
+        upgrades = recorded["plan"]["upgrades"]
+        check(type(upgrades) is list and len(upgrades) <= slots)
+        used = set()
+        for item in upgrades:
+            check(type(item) is dict and len(item) == 3)
+            did, pkg = item["deployment_id"], item["package"]
+            dep = self.deployments[did]
+            check(day % 7 in dep["windows"] and (did, pkg) not in used)
+            target = parse_version(item["version"])
+            check(target > dep["packages"][pkg])
+            versions = self.releases[pkg]
+            index = bisect_left(versions, target)
+            check(index < len(versions) and versions[index] == target)
+            used.add((did, pkg))
+        if len(used) < slots:
+            for did, dep in self.deployments.items():
+                if day % 7 in dep["windows"] and self.open[did]:
+                    for pkg, current in dep["packages"].items():
+                        check((did, pkg) in used or not self._has_fix(pkg, current))
+        return upgrades
+
     def _upgrades(self, day, slots):
-        if slots == 0:
+        if not slots or not any(
+                self.releases[pkg][-1] > current
+                for dep in self.deployments.values() if day % 7 in dep["windows"]
+                for pkg, current in dep["packages"].items()):
             return []
-        # A fresh container may have a different hash seed. Keep the planner's
-        # inputs in a stable order when verifying an exported decision.
+        # Keep planner input order stable across Python hash seeds.
         exposures = [self.open[did][aid] for did in self.sorted_ids
                      for aid in sorted(self.open[did])]
         args = day, slots, self.deployments, self.releases, self.advisories, exposures
         return [dict(deployment_id=did, package=pkg, version=render(version))
                 for did, pkg, version in guard(planner.plan(*args), *args)]
 
-    def apply(self, action, target, body, replay=False):
+    def apply(self, action, target, body, replay=False, recorded_plan=None):
         """Check the state before modifying it. Replay skips the planner and response assembly."""
         day = body["day"]
         if day < self.day:
@@ -186,6 +232,8 @@ class Fleet:
             if index and versions[index - 1] == version:
                 conflict("already_released")
             versions.insert(index, version)
+            self.fixable.pop(body["package"], None)
+            self.package_fixes.pop(body["package"], None)
             status, result = 201, {"release": body}
         elif action == "advisories":
             self._publish(body)
@@ -207,7 +255,10 @@ class Fleet:
             if day in self.planned:
                 conflict("already_planned")
             if not replay:
-                status, result = 201, {"plan": dict(body, upgrades=self._upgrades(day, body["slots"]))}
+                slots = body["slots"]
+                upgrades = (self._upgrades(day, slots) if recorded_plan is None else
+                            self._verify_upgrades(day, slots, recorded_plan))
+                status, result = 201, {"plan": dict(body, upgrades=upgrades)}
             self.planned.add(day)
         else:
             raise Fault()
