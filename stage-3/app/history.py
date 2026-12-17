@@ -55,12 +55,14 @@ class History:
         last = rows[-1]
         origins = last.opened
         if opened or closed:
-            if day != last.day or (len(rows) > 1 and rows[-2].opened is origins):
-                origins = origins.copy()
-            for aid in closed:
-                del origins[aid]
-            for aid in opened:
-                origins[aid] = day
+            if len(closed) == len(origins):
+                origins = dict.fromkeys(opened, day)
+            else:
+                if day != last.day or (len(rows) > 1 and rows[-2].opened is origins):
+                    origins = origins.copy()
+                for aid in closed:
+                    del origins[aid]
+                origins.update(dict.fromkeys(opened, day))
             self.pages.pop((did, day), None)
             self.weights.pop(id(origins), None)
         dep = fleet.deployments[did]

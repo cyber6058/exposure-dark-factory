@@ -57,8 +57,7 @@ class Fleet:
         self.affected = defaultdict(dict)
         self.fixable = {}
         self.package_fixes = defaultdict(dict)
-        self.open = {did: {} for did in self.owners}
-        self.pages = {}
+        self.plan_rows = {}
         self.planned = set()
 
     def require_deployment(self, did, team):
@@ -78,15 +77,22 @@ class Fleet:
     def advisory(self, aid):
         return {"advisory": dict(self.advisories[aid], advisory_id=aid, ranges=self.range_text[aid])}
 
-    def _ordered(self, did, ecosystem=None):
-        """Index membership only. Version, overdue and exploit status stay live."""
-        if did not in self.pages:
-            opened = self.open[did]
-            index = {None: sorted(opened)}
-            for aid in index[None]:
-                index.setdefault(opened[aid]["ecosystem"], []).append(aid)
-            self.pages[did] = index
-        return self.pages[did].get(ecosystem, ())
+    def _planner_rows(self, did):
+        """Materialize only when a live plan needs these rows. Replay reads
+        opening days directly and never constructs transient planner inputs.
+        """
+        if did not in self.plan_rows:
+            view = self.history.rows[did][-1]
+            rows = []
+            for aid in sorted(view.opened):
+                adv = self.advisories[aid]
+                pkg = identity(adv)
+                start = view.opened[aid]
+                rows.append(dict(deployment_id=did, advisory_id=aid, opened_day=start,
+                                 ecosystem=pkg[0], package=pkg[1], via=view.via[pkg],
+                                 fix_by=start + grace(adv["severity"])))
+            self.plan_rows[did] = rows
+        return self.plan_rows[did]
 
     def exposures(self, team, did_filter, limit, cursor, ecosystem=None, day=None):
         if day is None:
@@ -143,13 +149,6 @@ class Fleet:
                                   exploited_open=exploited, risk=risk)
         return summaries[day]
 
-    def _open(self, did, aid, day):
-        self.pages.pop(did, None)
-        deadline = day + grace(self.advisories[aid]["severity"])
-        self.open[did][aid] = dict(deployment_id=did, advisory_id=aid, opened_day=day,
-                                   ecosystem=self.advisories[aid]["ecosystem"],
-                                   package=self.advisories[aid]["package"], fix_by=deadline)
-
     def _affected(self, pkg, version):
         if version is None or pkg not in self.by_package:
             return frozenset()
@@ -175,13 +174,8 @@ class Fleet:
         for pkg in changed:
             before = self._affected(pkg, previous.get(pkg))
             after = self._affected(pkg, new.get(pkg))
-            for aid in before - after:
-                self.pages.pop(did, None)
-                del self.open[did][aid]
-                closed.append(aid)
-            for aid in after - before:
-                self._open(did, aid, body["day"])
-                opened.append(aid)
+            closed.extend(before - after)
+            opened.extend(after - before)
         self.deployments[did]["packages"] = new
         if changed:
             self._graph(did)
@@ -195,8 +189,7 @@ class Fleet:
         dep["requirements"] = {p: self.needs[p, key] for p, key in running.items()
                                if (p, key) in self.needs}
         self.via[did] = roots(running, dep["requirements"])
-        for exp in self.open[did].values():
-            exp["via"] = self.via[did][identity(exp)]
+        self.plan_rows.pop(did, None)
 
     def _publish(self, body):
         aid, pkg = body["advisory_id"], identity(body)
@@ -215,8 +208,7 @@ class Fleet:
         self.package_fixes.pop(pkg, None)
         for did, dep in self.deployments.items():
             if pkg in dep["packages"] and contains(ranges, dep["packages"][pkg]):
-                self._open(did, aid, body["day"])
-                self.open[did][aid]["via"] = self.via[did][pkg]
+                self.plan_rows.pop(did, None)
                 self.history.update(did, body["day"], self, [aid])
 
     def _rotate(self, body):
@@ -296,7 +288,7 @@ class Fleet:
                     check(not broken(packages | moves, moves, self.needs))
         if remaining:
             for i, packages in enumerate(allowed):
-                if not self.open[self.sorted_ids[i]]:
+                if not self.history.rows[self.sorted_ids[i]][-1].opened:
                     continue
                 for pkg, current in packages.items():
                     if pkg in used[i] or not self._has_fix(pkg, current):
@@ -315,8 +307,9 @@ class Fleet:
                 for dep in self.deployments.values() if eligible(dep, day)
                 for pkg, current in dep["packages"].items()):
             return []
-        exposures = [self.open[did][aid] for did in self.sorted_ids
-                     for aid in self._ordered(did)]
+        exposures = []
+        for did in self.sorted_ids:
+            exposures.extend(self._planner_rows(did))
         args = day, slots, self.deployments, self.releases, self.advisories, exposures
         with search_budget() as budget:
             proposed = planner.plan(*args)
