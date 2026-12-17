@@ -53,6 +53,7 @@ class History:
         self.prior = defaultdict(list)
         self.revisions = defaultdict(list)
         self.events = []
+        self.coverage = OrderedDict()
         self.flags = {}
         self.severity_days = []
         self.flag_seqs = []
@@ -61,8 +62,18 @@ class History:
         self.pages = OrderedDict()
         self.summaries = OrderedDict()
         self.weights = OrderedDict()
-        self.shared_day = None
-        self.shared = {}
+        self.shared = OrderedDict()
+
+    def newly_opened(self, members, day):
+        """Share the immutable opening map across identical fleet transitions."""
+        if len(members) < 16:
+            return dict.fromkeys(members, day)
+        key = day, frozenset(members)
+        if key not in self.shared:
+            if len(self.shared) >= 512:
+                self.shared.popitem(last=False)
+            self.shared[key] = MappingProxyType(dict.fromkeys(key[1], day))
+        return self.shared[key]
 
     def boundary(self, known):
         i = bisect_right(self.first, known, key=lambda t: t[0])
@@ -92,18 +103,7 @@ class History:
         origins = last.opened
         if opened or closed:
             if len(closed) == len(origins):
-                # Fleet-wide rollouts often give many deployments exactly
-                # the same set of new exposures. Share immutable day maps.
-                if len(opened) < 16:
-                    origins = dict.fromkeys(opened, day)
-                else:
-                    if self.shared_day != day:
-                        self.shared.clear()
-                        self.shared_day = day
-                    members = frozenset(opened)
-                    if members not in self.shared:
-                        self.shared[members] = MappingProxyType(dict.fromkeys(members, day))
-                    origins = self.shared[members]
+                origins = self.newly_opened(opened, day)
             else:
                 if (day != last.day or day < fleet.day or isinstance(origins, MappingProxyType) or self.weights
                         or (len(rows) > 1 and rows[-2].opened is origins)):
@@ -125,8 +125,10 @@ class History:
         prior = self.revisions[aid]
         if prior and prior[-1][2] != adv["severity"]:
             self.severity_days.append(day)
+        # A severity-only edit changes deadlines and weights, never membership.
+        if not prior or prior[-1][1] != ranges:
+            self.events.append(((day, seq), (adv["ecosystem"], adv["package"]), aid, ranges))
         prior.append(((day, seq), ranges, adv["severity"]))
-        self.events.append(((day, seq), (adv["ecosystem"], adv["package"]), aid, ranges))
 
     def severity(self, aid, day):
         versions = self.revisions[aid]
@@ -136,12 +138,21 @@ class History:
         return versions[i - 1][2] if i else 0
 
     def affected_at(self, packages, at, by_package):
-        for pkg, key in packages.items():
-            for aid in by_package.get(pkg, ()):
-                versions = self.revisions[aid]
-                i = bisect_right(versions, at, key=lambda v: v[0])
-                if i and contains(versions[i-1][1], key):
-                    yield aid
+        """Equal installs between the same range changes have identical coverage."""
+        epoch = bisect_right(self.events, at, key=lambda e: e[0])
+        signature = epoch, frozenset(packages.items())
+        if signature not in self.coverage:
+            members = set()
+            for pkg, key in packages.items():
+                for aid in by_package.get(pkg, ()):
+                    versions = self.revisions[aid]
+                    i = bisect_right(versions, at, key=lambda v: v[0])
+                    if i and contains(versions[i-1][1], key):
+                        members.add(aid)
+            if len(self.coverage) >= 1024:
+                self.coverage.popitem(last=False)
+            self.coverage[signature] = frozenset(members)
+        return self.coverage[signature]
 
     def correct(self, fleet, did, day, texts, packages):
         """Insert after the last moment of the scan day. Only this deployment
@@ -188,12 +199,18 @@ class History:
                     scanned = date
                     edges = {p: fleet.needs.get((p, key), ()) for p, key in packages.items()}
                     via = roots(packages, edges)
-                    held = {a: held.get(a, date)
-                            for a in self.affected_at(packages, at, fleet.by_package)}
+                    members = self.affected_at(packages, at, fleet.by_package)
+                    if members.isdisjoint(held):
+                        held = self.newly_opened(members, date)
+                    elif members != held.keys():
+                        held = {a: held.get(a, date) for a in members}
                 elif item in packages:
-                    if held is previous:
+                    covered = contains(ranges, packages[item])
+                    if covered == (aid in held):
+                        continue
+                    if held is previous or isinstance(held, MappingProxyType):
                         held = dict(held)
-                    if contains(ranges, packages[item]):
+                    if covered:
                         held.setdefault(aid, date)
                     else:
                         held.pop(aid, None)
