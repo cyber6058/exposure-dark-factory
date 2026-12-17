@@ -61,6 +61,8 @@ class History:
                      for d, dep in deployments.items()}
         self.pages = OrderedDict()
         self.summaries = OrderedDict()
+        self.origins = {}
+        self.groups = {}
         self.weights = OrderedDict()
         self.shared = OrderedDict()
 
@@ -105,7 +107,8 @@ class History:
             if len(closed) == len(origins):
                 origins = self.newly_opened(opened, day)
             else:
-                if (day != last.day or day < fleet.day or isinstance(origins, MappingProxyType) or self.weights
+                if (day != last.day or day < fleet.day or isinstance(origins, MappingProxyType)
+                        or id(origins) in self.origins
                         or (len(rows) > 1 and rows[-2].opened is origins)):
                     origins = origins.copy()
                 for aid in closed:
@@ -242,7 +245,20 @@ class History:
         A deadline multiplies the base by five. Exploitation multiplies it
         by ten. When both apply the two increments interact by 4 * 9.
         """
-        key = id(opened), epoch
+        # Independent scans and publications can build the same timeline
+        # in many distinct dicts. Group equal maps once, before computing
+        # weights for each combination of severity and flag knowledge.
+        identity = id(opened)
+        if identity not in self.origins:
+            if len(self.origins) >= 1200:
+                self.origins.clear()
+                self.groups.clear()
+                self.weights.clear()
+            group = self.groups.setdefault(frozenset(opened.items()), object())
+            # Strong references prevent object identifiers being recycled.
+            # update() copies an indexed map before modifying it.
+            self.origins[identity] = opened, group
+        key = self.origins[identity][1], epoch
         if key not in self.weights:
             changes = {}
             base = 0
@@ -265,7 +281,6 @@ class History:
                 values.append((late + dl, exploited + de, risk + dr))
             if len(self.weights) >= 900:
                 self.weights.popitem(last=False)
-            # Keep a strong reference so identities cannot be recycled.
-            self.weights[key] = opened, points, values
-        _, points, values = self.weights[key]
+            self.weights[key] = points, values
+        points, values = self.weights[key]
         return values[bisect_right(points, day)]
