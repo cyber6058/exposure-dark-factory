@@ -216,8 +216,7 @@ class Fleet:
         for pkg in changed:
             if pkg in new and new[pkg] not in self.catalog.get(pkg, {}):
                 conflict("unknown_release")
-        if body["day"] < self.day:
-            self.history.correct(self, did, body["day"], texts, new)
+        if body["day"] < self.day and self.history.correct(self, did, body["day"], texts, new):
             return texts, new
         if len(changed) == 1:
             p = changed[0]

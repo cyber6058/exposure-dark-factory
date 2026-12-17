@@ -35,6 +35,7 @@ class Snapshot(NamedTuple):
 
 class Superseded(NamedTuple):
     superseded_seq: int
+    recorded_day: int
     start: int
     rows: list
 
@@ -75,6 +76,8 @@ class History:
             prior = self.prior[did]
             i = bisect_left(prior, boundary, key=lambda x: x.superseded_seq)
             while i < len(prior):
+                if prior[i].recorded_day > day + 14:
+                    break
                 if prior[i].start <= day:
                     rows = prior[i].rows
                     break
@@ -102,7 +105,7 @@ class History:
                         self.shared[members] = MappingProxyType(dict.fromkeys(members, day))
                     origins = self.shared[members]
             else:
-                if (day != last.day or isinstance(origins, MappingProxyType) or self.weights
+                if (day != last.day or day < fleet.day or isinstance(origins, MappingProxyType) or self.weights
                         or (len(rows) > 1 and rows[-2].opened is origins)):
                     origins = origins.copy()
                 for aid in closed:
@@ -149,7 +152,13 @@ class History:
         rows = self.rows[did]
         pos = bisect_right(rows, day, key=lambda row: row.day) - 1
         old = rows[pos:]
-        self.prior[did].append(Superseded(fleet.seq, day, old))
+        self.prior[did].append(Superseded(fleet.seq, fleet.day, day, old))
+        # A report can be late for the fleet but still be the next event
+        # for this deployment. With no subsequent feed changes, the normal
+        # version delta is valid at the scan moment. Keep the old view above
+        # for earlier knowledge cuts, then let the caller apply that delta.
+        if rows[-1].day <= day and (not self.events or self.events[-1][0][0] <= day):
+            return False
         prefix = pos + int(old[0].day < day)
         # Settings don't arrive late. Preserve their end-of-day values, and
         # replay scan and feed moments in valid time, including same-day gaps.
@@ -197,6 +206,7 @@ class History:
         fleet.scan_text[did] = texts
         fleet.last_scans[did] = scanned
         fleet._graph(did)
+        return True
 
     def ordered(self, did, snapshot, ecosystem, advisories):
         key = did, snapshot.day, snapshot.recorded_seq
