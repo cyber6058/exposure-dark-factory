@@ -58,6 +58,7 @@ class Fleet:
         self.deltas = defaultdict(dict)
         self.fixable = {}
         self.package_fixes = defaultdict(dict)
+        self.complete = set()
         self.plan_rows = {}
         self.planned = set()
 
@@ -221,6 +222,7 @@ class Fleet:
         self.by_package[pkg].append(aid)
         self.affected.pop(pkg, None)
         self.deltas.pop(pkg, None)
+        self.complete.clear()
         self.fixable.pop(pkg, None)
         self.package_fixes.pop(pkg, None)
         for did, dep in self.deployments.items():
@@ -304,8 +306,17 @@ class Fleet:
                 if moves:
                     check(not broken(packages | moves, moves, self.needs))
         if remaining:
+            # Extension feasibility depends on the installed set, the moves
+            # already made here, the unused capacity and the shared targets.
+            # Reuse exact proofs until a release, yank or advisory changes
+            # the search space. Eligibility and rule 3 were checked above.
+            shared_key = frozenset(shared) if self.needs else frozenset()
             for i, packages in enumerate(allowed):
-                if not self.history.rows[self.sorted_ids[i]][-1].opened:
+                if not packages or not self.history.rows[self.sorted_ids[i]][-1].opened:
+                    continue
+                proof = (frozenset(packages.items()), frozenset(used[i].items()),
+                         remaining, shared_key)
+                if proof in self.complete:
                     continue
                 for pkg, current in packages.items():
                     if pkg in used[i] or not self._has_fix(pkg, current):
@@ -316,6 +327,9 @@ class Fleet:
                                and exposed - self._affected(pkg, key))
                     check(not closing_set(packages | used[i], used[i], self.needs,
                                           self.releases, pkg, targets, remaining, shared))
+                if len(self.complete) >= 1200:
+                    self.complete.clear()
+                self.complete.add(proof)
         return upgrades
 
     def _upgrades(self, day, slots):
@@ -363,6 +377,7 @@ class Fleet:
                         self._graph(did)
                         self.history.update(did, body["day"], self)
             insort(self.releases[pkg], (key, text, edges))
+        self.complete.clear()
         self.fixable.pop(pkg, None)
         self.package_fixes.pop(pkg, None)
         return dict(body, ecosystem=pkg[0], version=text)
