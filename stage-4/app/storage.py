@@ -11,12 +11,13 @@ from .domain import Fleet, conflict, identity
 from .versions import parse
 from .validation import Fault, check
 
-FORMAT = "exposure-3"
+FORMAT = "exposure-4"
+THIRD = "exposure-3"
 PREVIOUS = "exposure-2"
 # This boundary is a separate journal row. Replay derives the floor from
 # successful requests in the immutable prefix, never a caller-supplied day.
-MIGRATION = {b"@exposure-2": PREVIOUS, b"@exposure-1": "exposure-1"}
 LEGACY = "exposure-1"
+MIGRATION = {b"@" + f.encode("ascii"): f for f in (LEGACY, PREVIOUS, THIRD)}
 EMPTY = dict(teams=[], deployments=[], feed_token=None, scanner_token=None, ops_token=None)
 
 
@@ -80,12 +81,17 @@ class SavedReply:
             return self.cached
 
 
-def execute(fleet, action, target, body, team, recorded_plan=None, legacy=False, scan=None, previous=False):
+def execute(fleet, action, target, body, team, recorded_plan=None, legacy=False, scan=None,
+            source=FORMAT):
     """Use the same domain transitions and response bytes for live and imported requests."""
     try:
         status, answer = fleet.apply(action, target, body, team=team,
-                                     recorded_plan=recorded_plan, legacy=legacy, scan=scan)
-        if (legacy or previous) and "release" in answer:
+                                     recorded_plan=recorded_plan, legacy=legacy, scan=scan,
+                                     old=source != FORMAT)
+        if source != FORMAT and "advisory" in answer:
+            answer["advisory"].pop("amended_day")
+            answer["advisory"].pop("withdrawn_day")
+        if (legacy or source == PREVIOUS) and "release" in answer:
             answer["release"].pop("requires")
         if legacy:
             # Regenerate the original wire shape, never rewrite saved retry bytes.
@@ -163,17 +169,24 @@ class Projection:
         return scan, packed
 
     def remember(self, caller, key, request, status, response, compact_plan, scan):
-        if compact_plan or (scan is not None and status == 200):
+        if scan is not None and status == 200:
+            # A late report can acknowledge a newer scan. The request still
+            # fingerprints the incoming report, the reply expands its own ref.
+            ref = self.fleet.latest_ref[request[0].split("/")[2]]
+            if ref is not None:
+                response = SavedReply(response, self.fleet, self.scans[ref])
+        elif compact_plan:
             response = SavedReply(response, self.fleet, scan)
         self.keys[caller, key] = request, status, response
         return status, response
 
     def restore(self, record, validate, source=FORMAT):
         if record in MIGRATION:
-            check(not self.migrated)
             self.migrated = True
             if MIGRATION[record] == PREVIOUS:
                 self.fleet.history.floor = self.fleet.day
+            if MIGRATION[record] in (PREVIOUS, THIRD):
+                self.fleet.history.import_day = self.fleet.day
             self.append(record)
             return
         metadata, raw, response = record.split(b"\t")
@@ -185,7 +198,7 @@ class Projection:
             check(header[-1] in ("scan", "items"))
             role, key, path, status, team = header[:5]
         if legacy:
-            check(not self.native and not self.migrated and (not validate or source != FORMAT))
+            check(not self.native and not self.migrated and (not validate or source == LEGACY))
             role, key, path, status = header
             team = None
         else:
@@ -220,14 +233,15 @@ class Projection:
             if compact_scan:
                 check(action == "scans")
             else:
-                validation.mutation(action, body, legacy, source == PREVIOUS)
+                validation.mutation(action, body, legacy, source == PREVIOUS,
+                                    advisory=self.fleet.advisories.get(target), old=source != FORMAT)
             check(status in (200, 201, 404, 409))
             recorded_plan = None
             if action == "plans":
                 recorded_plan = json.loads(response)
                 check(type(recorded_plan) is dict)
             check((status, response) == execute(
-                self.fleet, action, target, body, team, recorded_plan, legacy, scan, source == PREVIOUS))
+                self.fleet, action, target, body, team, recorded_plan, legacy, scan, source))
         elif status < 400:
             # On startup these are already committed, validated rows. Skip
             # generating historical plans and responses during crash recovery.
@@ -243,7 +257,7 @@ class Projection:
 
 def unpack(document):
     validation.fields(document, "format digest journal")
-    check(document["format"] in (FORMAT, PREVIOUS, LEGACY) and type(document["journal"]) is str)
+    check(document["format"] in (FORMAT, THIRD, PREVIOUS, LEGACY) and type(document["journal"]) is str)
     try:
         data = base64.b64decode(document["journal"], validate=True)
         check(base64.b64encode(data).decode("ascii") == document["journal"])
@@ -266,14 +280,14 @@ def unpack(document):
         source = document["format"]
         if source != FORMAT:
             records.append(b"@" + source.encode("ascii"))
-        boundaries = [row for row in records if row in MIGRATION]
-        check(len(boundaries) <= 1)
-        if boundaries:
-            source = MIGRATION[boundaries[0]]
+        chain = [MIGRATION[row] for row in records if row in MIGRATION] + [FORMAT]
+        check(chain == sorted(set(chain)))
+        sources = iter(chain)
+        source = next(sources)
         for i in range(1, len(records)):
             projection.restore(records[i], validate=True, source=source)
             if records[i] in MIGRATION:
-                source = FORMAT
+                source = next(sources)
         return projection, records
     except (ValueError, TypeError, IndexError, KeyError, RecursionError, zlib.error, Fault):
         raise Fault() from None

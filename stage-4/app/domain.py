@@ -1,5 +1,5 @@
 """Fleet projection. All public operations run under the journal's writer lock."""
-from bisect import bisect_right, insort
+from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
 
 from . import planner
@@ -39,6 +39,7 @@ class Fleet:
         self.owners = {x["deployment_id"]: x["team_id"] for x in initial["deployments"]}
         self.sorted_ids = sorted(self.owners)
         self.last_scans = dict.fromkeys(self.owners)
+        self.latest_ref = dict.fromkeys(self.owners)
         self.scan_text = {did: {} for did in self.owners}
         self.history = History(self.deployments)
         self.via = {did: {} for did in self.owners}
@@ -98,14 +99,28 @@ class Fleet:
                                    for aid in sorted(view.opened)]
         return self.plan_rows[did]
 
-    def exposures(self, team, did_filter, limit, cursor, ecosystem=None, day=None):
+    def accepted_until(self, did, aid, day):
+        periods = self.acceptances.get(did, {}).get(aid)
+        if periods:
+            pos = bisect_right(periods, day, key=lambda t: t[0])
+            if pos and periods[pos-1][1] >= day:
+                return periods[pos-1][1]
+        return None
+
+    def _flag(self, aid, boundary):
+        seq = self.history.flags.get(aid)
+        if seq is not None and (boundary is None or seq < boundary):
+            return self.advisories[aid]["exploited_day"]
+        return None
+
+    def exposures(self, team, did_filter, limit, cursor, ecosystem=None, day=None, boundary=None):
         if day is None:
             day = self.day
         result = []
         for did in ([did_filter] if did_filter else self.sorted_ids):
             if did < cursor[0] or (team is not None and self.owners[did] != team):
                 continue
-            view = self.history.snapshot(did, day)
+            view = self.history.snapshot(did, day, boundary)
             ordered = self.history.ordered(did, view, ecosystem, self.advisories)
             start = bisect_right(ordered, cursor[1]) if did == cursor[0] else 0
             for aid in ordered[start:]:
@@ -114,27 +129,35 @@ class Fleet:
                 adv = self.advisories[aid]
                 pkg = identity(adv)
                 opened = view.opened[aid]
-                due = opened + grace(adv["severity"])
-                active = adv["exploited_day"]
+                due = opened + grace(self.history.severity(aid, day))
+                active = self._flag(aid, boundary)
+                until = self.accepted_until(did, aid, day)
                 result.append(dict(deployment_id=did, advisory_id=aid, ecosystem=pkg[0],
                                    package=pkg[1], version=view.texts[pkg], via=view.via[pkg],
-                                   opened_day=opened, fix_by=due, overdue=day > due,
+                                   opened_day=opened, fix_by=due, accepted_until=until,
+                                   overdue=day > due and until is None,
                                    exploited=active is not None and active <= day))
         return {"exposures": result, "has_more": False}
 
-    def summary(self, day=None):
+    def summary(self, day=None, boundary=None):
         if day is None:
             day = self.day
         summaries = self.history.summaries
-        if day not in summaries:
+        cache_key = day, boundary
+        if cache_key not in summaries:
             count = overdue = exploited = risk = 0
-            factors = {aid: (grace(adv["severity"]), adv["exploited_day"], adv["severity"])
-                       for aid, adv in self.advisories.items()}
+            flags = self.history.flag_seqs
+            epoch = (bisect_right(self.history.severity_days, day),
+                     len(flags) if boundary is None else bisect_left(flags, boundary))
+            factors = {}
+            for aid in self.advisories:
+                severity = self.history.severity(aid, day)
+                factors[aid] = grace(severity), self._flag(aid, boundary), severity
             for did in self.sorted_ids:
-                view = self.history.snapshot(did, day)
+                view = self.history.snapshot(did, day, boundary)
                 count += len(view.opened)
                 if len(view.opened) >= 64:
-                    late, active, score = self.history.totals(view.opened, day, factors)
+                    late, active, score = self.history.totals(view.opened, day, factors, epoch)
                     overdue += late
                     exploited += active
                 else:
@@ -146,12 +169,18 @@ class Fleet:
                         overdue += late
                         exploited += active
                         score += severity * (10 if active else 1) * (5 if late else 1)
+                for aid in self.acceptances.get(did, ()):
+                    if aid in view.opened and self.accepted_until(did, aid, day) is not None:
+                        delay, flag, severity = factors[aid]
+                        late = day > view.opened[aid] + delay
+                        overdue -= late
+                        score -= severity * (10 if flag is not None and flag <= day else 1) * (5 if late else 1)
                 risk += view.criticality * score
             if len(summaries) >= 512:
                 summaries.popitem(last=False)
-            summaries[day] = dict(day=day, open_exposures=count, overdue=overdue,
+            summaries[cache_key] = dict(day=day, open_exposures=count, overdue=overdue,
                                   exploited_open=exploited, risk=risk)
-        return summaries[day]
+        return summaries[cache_key]
 
     def _affected(self, pkg, version):
         if version is None or pkg not in self.by_package:
@@ -159,7 +188,8 @@ class Fleet:
         cache = self.affected[pkg]
         if version not in cache:
             cache[version] = frozenset(aid for aid in self.by_package[pkg]
-                                       if contains(self.advisories[aid]["ranges"], version))
+                                       if self.advisories[aid]["withdrawn_day"] is None
+                                       and contains(self.advisories[aid]["ranges"], version))
         return cache[version]
 
     def _delta(self, pkg, old, new):
@@ -186,6 +216,9 @@ class Fleet:
         for pkg in changed:
             if pkg in new and new[pkg] not in self.catalog.get(pkg, {}):
                 conflict("unknown_release")
+        if body["day"] < self.day:
+            self.history.correct(self, did, body["day"], texts, new)
+            return texts, new
         if len(changed) == 1:
             p = changed[0]
             opened, closed = self._delta(p, previous.get(p), new.get(p))
@@ -201,6 +234,7 @@ class Fleet:
         self.scan_text[did] = texts
         self.last_scans[did] = body["day"]
         self.history.update(did, body["day"], self, opened, closed)
+        return texts, new
 
     def _graph(self, did):
         dep = self.deployments[did]
@@ -220,7 +254,8 @@ class Fleet:
                    parse(eco, i["fixed"]) if i["fixed"] else None) for i in body["ranges"]]
         self.advisories[aid] = dict(ecosystem=eco, package=name, ranges=ranges, severity=body["severity"],
                                     likelihood=body["likelihood"], published_day=body["day"],
-                                    exploited_day=None)
+                                    exploited_day=None, amended_day=None, withdrawn_day=None)
+        self.history.revise(aid, self.advisories[aid], body["day"], self.seq)
         self.by_package[pkg].append(aid)
         self.affected.pop(pkg, None)
         self.deltas.pop(pkg, None)
@@ -238,6 +273,33 @@ class Fleet:
                     rows = self.plan_rows.setdefault(did, [])
                     row = self._planner_row(did, aid, body["day"])
                     insort(rows, row, key=lambda r: r["advisory_id"])
+
+    def _revise(self, aid, body, withdraw):
+        adv = self.advisories[aid]
+        pkg, day = identity(adv), body["day"]
+        if withdraw:
+            adv["withdrawn_day"] = day
+        else:
+            adv["amended_day"] = day
+            adv["severity"] = body.get("severity", adv["severity"])
+            if "ranges" in body:
+                self.range_text[aid] = body["ranges"]
+                adv["ranges"] = [bounds(pkg[0], r) for r in body["ranges"]]
+        self.history.revise(aid, adv, day, self.seq)
+        self.affected.pop(pkg, None)
+        self.deltas.pop(pkg, None)
+        self.complete.clear()
+        self.fixable.pop(pkg, None)
+        self.package_fixes.pop(pkg, None)
+        for did, dep in self.deployments.items():
+            if pkg not in dep["packages"]:
+                continue
+            before = aid in self.history.rows[did][-1].opened
+            after = not withdraw and contains(adv["ranges"], dep["packages"][pkg])
+            if before or after:
+                self.plan_rows.pop(did, None)
+            if before != after:
+                self.history.update(did, day, self, [aid] if after else (), [aid] if before else ())
 
     def _rotate(self, body):
         caller = body.get("role", "team"), body.get("team_id")
@@ -323,15 +385,20 @@ class Fleet:
             for i, packages in enumerate(allowed):
                 if not packages or not self.history.rows[self.sorted_ids[i]][-1].opened:
                     continue
+                did = self.sorted_ids[i]
+                accepted = frozenset(a for a in self.acceptances.get(did, ())
+                                     if self.accepted_until(did, a, day) is not None)
                 proof = (frozenset(packages.items()), frozenset(used[i].items()),
-                         remaining, shared_key)
+                         remaining, shared_key, accepted)
                 if proof in self.complete:
                     continue
                 for pkg, current in packages.items():
                     if pkg in used[i] or not self._has_fix(pkg, current):
                         continue
+                    exposed = self._affected(pkg, current) - accepted
+                    if accepted and not any(self.fixable[pkg].get(a, current) > current for a in exposed):
+                        continue
                     check(self.needs)
-                    exposed = self._affected(pkg, current)
                     targets = (key for key, _, _ in self.releases[pkg] if key > current
                                and exposed - self._affected(pkg, key))
                     check(not closing_set(packages | used[i], used[i], self.needs,
@@ -352,7 +419,7 @@ class Fleet:
                 pkg, key, text = self.release_rows[index]
                 did = self.sorted_ids[dep]
                 confirmed = any(at > (when, seq) and pkg in seen and seen[pkg] >= key
-                                for at, seen in self.observed[did])
+                                for at, (_, seen) in self.observed[did])
                 results.append(dict(day=when, deployment_id=did, team_id=self.owners[did],
                                     ecosystem=pkg[0], package=pkg[1], version=text,
                                     confirmed=confirmed))
@@ -366,7 +433,13 @@ class Fleet:
             return []
         exposures = []
         for did in self.sorted_ids:
-            exposures.extend(self._planner_rows(did))
+            rows = self._planner_rows(did)
+            if did not in self.acceptances:
+                exposures.extend(rows)
+            else:
+                for row in rows:
+                    until = self.accepted_until(did, row["advisory_id"], day)
+                    exposures.append(row if until is None else dict(row, accepted_until=until))
         active = {aid: a for aid, a in self.advisories.items() if a.get("withdrawn_day") is None}
         args = day, slots, self.deployments, self.releases, active, exposures
         with search_budget() as budget:
@@ -410,11 +483,12 @@ class Fleet:
         return dict(body, ecosystem=pkg[0], version=text)
 
     def apply(self, action, target, body, replay=False, recorded_plan=None, team=None,
-              legacy=False, scan=None):
+              legacy=False, scan=None, old=False):
         """Check the state before modifying it. Replay skips the planner and response assembly."""
         day = body["day"]
         self.seq += 1
-        if day < self.day:
+        if day < self.day and (action != "scans" or old or
+                               day < max(self.day - 14, self.history.import_day)):
             conflict("stale_time")
         status, result = 200, None
         if action == "tokens":
@@ -431,25 +505,47 @@ class Fleet:
         elif action == "advisories":
             self._publish(body, replay)
             status, result = 201, self.advisory(body["advisory_id"])
-        elif action == "exploited":
+        elif action in ("exploited", "amendments", "withdrawal"):
             adv = self.advisories[target]
-            if adv["exploited_day"] is not None:
-                conflict("already_exploited")
-            adv["exploited_day"] = day
-            self.history.weights.clear()
+            if adv["withdrawn_day"] is not None:
+                conflict("withdrawn")
+            if action == "exploited":
+                since = body.get("since", day)
+                if since < adv["published_day"]:
+                    conflict("before_publication")
+                if adv["exploited_day"] is not None:
+                    conflict("already_exploited")
+                adv["exploited_day"] = since
+                self.history.flags[target] = self.seq
+                self.history.flag_seqs.append(self.seq)
+            else:
+                self._revise(target, body, action == "withdrawal")
             result = self.advisory(target)
+        elif action == "acceptances":
+            did, aid, until = body["deployment_id"], body["advisory_id"], body["until"]
+            self.require_deployment(did, team)
+            if aid not in self.history.rows[did][-1].opened:
+                conflict("not_exposed")
+            periods = self.acceptances[did].setdefault(aid, [])
+            if not periods or periods[-1][1] < until:
+                periods.append((day, until))
+            status, result = 201, {"acceptance": {"deployment_id": did, "advisory_id": aid,
+                                                  "from": day, "until": until}}
         elif action in ("scans", "changes"):
             if action == "scans":
-                self._scan(target, body, scan)
+                report = self._scan(target, body, scan)
+                if self.last_scans[target] == day:
+                    self.latest_ref[target] = scan.index if scan else None
                 recent = self.observed[target]
-                recent.append(((day, self.seq), self.deployments[target]["packages"]))
+                recent.append(((day, self.seq), report))
                 if len(recent) > 15:
                     recent[:] = [row for row in recent if row[0][0] >= self.day - 14]
             else:
                 self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
                 self.history.update(target, day, self)
             if not replay:
-                result = self.deployment(target, scan.index if scan else None, day)
+                result = self.deployment(target, self.latest_ref[target] if scan else None,
+                                         max(day, self.day))
         elif action == "plans":
             if day in self.planned:
                 conflict("already_planned")
@@ -470,6 +566,8 @@ class Fleet:
             self.planned.add(day)
         else:
             raise Fault()
-        self.history.summaries.pop(day, None)
-        self.day = day
+        self.history.summaries.clear()
+        if day > self.day:
+            self.history.first.append((day, self.seq))
+            self.day = day
         return status, result

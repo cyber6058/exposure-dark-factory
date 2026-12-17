@@ -26,7 +26,7 @@ def protected(store, method, path, query, headers, raw):
         keys = headers.get_all("Idempotency-Key", [])
         check(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
         body = decode(raw)
-        validation.mutation(action, body)
+        validation.mutation(action, body, advisory=fleet.advisories.get(target))
         return store.write(caller, keys[0], path, action, target, body)
     if raw:
         validation.fields(decode(raw), "")
@@ -35,13 +35,13 @@ def protected(store, method, path, query, headers, raw):
         did = params.get("deployment_id", [None])[0]
         if did is not None:
             fleet.require_deployment(did, team)
-        result = fleet.exposures(team, did, *validation.page(params), day=validation.as_of(params, fleet))
+        result = fleet.exposures(team, did, *validation.page(params), *validation.read_time(params, fleet))
     elif action == "deployment":
         result = fleet.deployment(target, day=validation.as_of(params, fleet))
     elif action == "advisory":
         result = fleet.advisory(target)
     else:
-        result = fleet.summary(validation.as_of(params, fleet))
+        result = fleet.summary(*validation.read_time(params, fleet))
     return 200, encode(result)
 
 

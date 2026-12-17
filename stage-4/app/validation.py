@@ -107,7 +107,7 @@ def bounds(eco, interval):
     return lo, hi
 
 
-def mutation(action, body, legacy=False, previous=False):
+def mutation(action, body, legacy=False, previous=False, *, advisory=None, old=False):
     optional = "" if legacy else "ecosystem"
     check(not legacy or action not in ("freezes", "yanks"))
     check(type(body) is dict)
@@ -152,7 +152,29 @@ def mutation(action, body, legacy=False, previous=False):
         for interval in ranges:
             bounds(eco, interval)
     elif action == "exploited":
+        fields(body, "day", "" if old else "since")
+        if "since" in body:
+            integer(body["since"], 0, body["day"])
+    elif action == "withdrawal":
+        check(not old)
         fields(body, "day")
+    elif action == "amendments":
+        check(not old)
+        fields(body, "day", "ranges severity")
+        check(len(body) >= 2)
+        if "severity" in body:
+            integer(body["severity"], 0, 100)
+        if "ranges" in body:
+            ranges = body["ranges"]
+            check(type(ranges) is list and 1 <= len(ranges) <= 10)
+            for interval in ranges:
+                bounds(advisory["ecosystem"], interval)
+    elif action == "acceptances":
+        check(not old)
+        fields(body, "deployment_id advisory_id until day")
+        matches(ID, body["deployment_id"])
+        matches(ID, body["advisory_id"])
+        integer(body["until"], body["day"])
     elif action == "scans":
         fields(body, "day packages")
         check(type(body["packages"]) is list)
@@ -187,6 +209,17 @@ def as_of(query, fleet):
     return day
 
 
+def read_time(query, fleet):
+    day = as_of(query, fleet)
+    if "known" not in query:
+        return day, None
+    values = query["known"]
+    check("as_of" in query and len(values) == 1 and re.fullmatch("[0-9]+", values[0]))
+    known = int(values[0])
+    integer(known, max(day, fleet.history.import_day), fleet.day)
+    return day, fleet.history.boundary(known)
+
+
 def page(query):
     for key in ("deployment_id", "limit", "after", "ecosystem"):
         if key in query:
@@ -207,6 +240,9 @@ def page(query):
 
 
 ROUTES = {
+    ("POST", "/acceptances"): ("acceptances", ("team", "ops")),
+    ("POST", "/advisories/*/amendments"): ("amendments", ("feed",)),
+    ("POST", "/advisories/*/withdrawal"): ("withdrawal", ("feed",)),
     ("POST", "/yanks"): ("yanks", ("feed",)),
     ("POST", "/freezes"): ("freezes", ("ops", "team")),
     ("POST", "/releases"): ("releases", ("feed",)),
