@@ -10,4 +10,6 @@ Check readiness with `curl -fsS http://127.0.0.1:8080/health`. Supply a differen
 
 Use `POST /_test/reset` to initialize the fleet. Keep test endpoints on a trusted network. The unauthenticated export contains credentials, full request history and responses. Its SHA-256 checksum detects corruption and does not authenticate the sender.
 
-A single writer commits each operation and its retry response together in SQLite WAL mode with full synchronization. The service replays accepted events on startup and uses saved plan responses without running the optimizer again. State in `/srv/data` survives `docker restart exposure-1` or `docker kill exposure-1` followed by `docker start exposure-1`. To retain it across container removal, add `-v exposure-data:/srv/data` to the run options.
+A single writer commits each operation and its retry response together in SQLite WAL mode with full synchronization. The service replays accepted events on startup and uses saved plan responses without running the optimizer again. Import checks the journal by reconstructing each response, including refusals and plans, before replacing the receiving state. Use the same service revision on both sides of a transfer.
+
+State in `/srv/data` survives `docker restart exposure-1` or `docker kill exposure-1` followed by `docker start exposure-1`. To retain it across container removal, add `-v exposure-data:/srv/data` to the run options.

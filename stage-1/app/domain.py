@@ -163,7 +163,10 @@ class Fleet:
     def _upgrades(self, day, slots):
         if slots == 0:
             return []
-        exposures = [e for opened in self.open.values() for e in opened.values()]
+        # A fresh container may have a different hash seed. Keep the planner's
+        # inputs in a stable order when verifying an exported decision.
+        exposures = [self.open[did][aid] for did in self.sorted_ids
+                     for aid in sorted(self.open[did])]
         args = day, slots, self.deployments, self.releases, self.advisories, exposures
         return [dict(deployment_id=did, package=pkg, version=render(version))
                 for did, pkg, version in guard(planner.plan(*args), *args)]

@@ -166,3 +166,37 @@ def page(query):
         for item in cursor:
             matches(ID, item)
     return int(significant), cursor
+
+
+ROUTES = {
+    ("POST", "/releases"): ("releases", ("feed",)),
+    ("POST", "/advisories"): ("advisories", ("feed",)),
+    ("POST", "/advisories/*/exploited"): ("exploited", ("feed",)),
+    ("POST", "/deployments/*/scans"): ("scans", ("scanner",)),
+    ("POST", "/deployments/*/changes"): ("changes", ("ops",)),
+    ("POST", "/tokens"): ("tokens", ("ops",)),
+    ("POST", "/plans"): ("plans", ("ops",)),
+    ("GET", "/advisories/*"): ("advisory", ("ops",)),
+    ("GET", "/deployments/*"): ("deployment", ("ops", "team")),
+    ("GET", "/exposures"): ("exposures", ("ops", "team")),
+    ("GET", "/summary"): ("summary", ("ops",)),
+}
+
+
+def resolve(fleet, method, path, role, team=None):
+    parts = path.split("/")
+    target = None
+    if len(parts) >= 3 and parts[1] in ("deployments", "advisories"):
+        target, parts[2] = parts[2], "*"
+    route = ROUTES.get((method, "/".join(parts)))
+    if route is None:
+        raise Fault(404, "not_found")
+    action, allowed = route
+    if role not in allowed:
+        raise Fault(403, "forbidden")
+    if target is not None:
+        if parts[1] == "deployments":
+            fleet.require_deployment(target, team)
+        elif target not in fleet.advisories:
+            raise Fault(404, "not_found")
+    return action, target

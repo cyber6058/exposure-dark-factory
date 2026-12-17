@@ -22,6 +22,15 @@ def fingerprint(path, raw):
     return path, hashlib.sha256(raw).digest()
 
 
+def execute(fleet, action, target, body):
+    """Use the same domain transitions and response bytes for live and imported requests."""
+    try:
+        status, answer = fleet.apply(action, target, body)
+    except Fault as exc:
+        status, answer = exc.response()
+    return status, encode(answer)
+
+
 class Projection:
     def __init__(self, initial):
         self.fleet = Fleet(initial)
@@ -45,14 +54,22 @@ class Projection:
         metadata, raw, response = record.split(b"\t")
         role, key, path, status = json.loads(metadata)
         body = json.loads(raw)
-        action = path.rsplit("/", 1)[1]
-        target = path.split("/")[2] if path.count("/") == 3 else None
         if validate:
-            validation.mutation(action, body)
+            # The checksum alone cannot prove that the journal is possible.
+            # Replay the original request against the preceding state, including
+            # refusals, and compare exact bytes (e.g. true must not equal 1).
+            check(type(path) is str and type(status) is int and type(role) is str)
             check(type(key) is str and 1 <= len(key) <= 200)
-            check(role in ("feed", "ops", "scanner") and (role, key) not in self.keys)
-            check(status in (200, 201, 404, 409) and type(json.loads(response)) is dict)
-        if status < 400:
+            check((role, key) not in self.keys and self.fleet.credentials.get((role, None)))
+            check(metadata == encode([role, key, path, status]) and raw == encode(body))
+            action, target = validation.resolve(self.fleet, "POST", path, role)
+            validation.mutation(action, body)
+            check((status, response) == execute(self.fleet, action, target, body))
+        elif status < 400:
+            # On startup these are already committed, validated rows. Skip
+            # generating historical plans and responses during crash recovery.
+            action = path.rsplit("/", 1)[1]
+            target = path.split("/")[2] if path.count("/") == 3 else None
             self.fleet.apply(action, target, body, replay=True)
         self.keys[role, key] = fingerprint(path, raw), status, response
         self.append(record)
@@ -63,6 +80,7 @@ def unpack(document):
     check(document["format"] == FORMAT and type(document["journal"]) is str)
     try:
         data = base64.b64decode(document["journal"], validate=True)
+        check(base64.b64encode(data).decode("ascii") == document["journal"])
         check(hashlib.sha256(data).hexdigest() == document["digest"])
         decoder = zlib.decompressobj()
         raw = decoder.decompress(data, 512 * 1024 * 1024)
@@ -70,6 +88,7 @@ def unpack(document):
         records = raw.split(b"\n")
         records.pop()
         initial = json.loads(records[0])
+        check(records[0] == encode(initial))
         if initial != EMPTY:
             validation.reset(initial)
         projection = Projection(initial)
@@ -118,11 +137,7 @@ class Journal:
         # Readers also hold the lock. No one sees a speculative mutation, and
         # any failed commit rebuilds the projection from the durable log.
         try:
-            try:
-                status, answer = state.fleet.apply(action, target, body)
-            except Fault as exc:
-                status, answer = exc.response()
-            response = encode(answer)
+            status, response = execute(state.fleet, action, target, body)
             header = encode([role, key, path, status])
             record = b"\t".join((header, raw, response))
             with self.db:

@@ -7,24 +7,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 from . import validation
-from .domain import missing
 from .storage import Journal, Projection, encode, unpack
 from .validation import Fault, check, decode
-
-ROUTES = {
-    ("POST", "/releases"): ("releases", ("feed",)),
-    ("POST", "/advisories"): ("advisories", ("feed",)),
-    ("POST", "/advisories/*/exploited"): ("exploited", ("feed",)),
-    ("POST", "/deployments/*/scans"): ("scans", ("scanner",)),
-    ("POST", "/deployments/*/changes"): ("changes", ("ops",)),
-    ("POST", "/tokens"): ("tokens", ("ops",)),
-    ("POST", "/plans"): ("plans", ("ops",)),
-    ("GET", "/advisories/*"): ("advisory", ("ops",)),
-    ("GET", "/deployments/*"): ("deployment", ("ops", "team")),
-    ("GET", "/exposures"): ("exposures", ("ops", "team")),
-    ("GET", "/summary"): ("summary", ("ops",)),
-}
-
 
 def protected(store, method, path, query, headers, raw):
     fleet = store.state.fleet
@@ -34,21 +18,7 @@ def protected(store, method, path, query, headers, raw):
     if scheme.lower() != "bearer" or caller is None:
         raise Fault(401, "unauthenticated")
     role, team = caller
-    parts = path.split("/")
-    target = None
-    if len(parts) >= 3 and parts[1] in ("deployments", "advisories"):
-        target, parts[2] = parts[2], "*"
-    route = ROUTES.get((method, "/".join(parts)))
-    if route is None:
-        missing()
-    action, allowed = route
-    if role not in allowed:
-        raise Fault(403, "forbidden")
-    if target is not None:
-        if parts[1] == "deployments":
-            fleet.require_deployment(target, team)
-        elif target not in fleet.advisories:
-            missing()
+    action, target = validation.resolve(fleet, method, path, role, team)
     if method == "POST":
         keys = headers.get_all("Idempotency-Key", [])
         check(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
