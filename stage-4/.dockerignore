@@ -1,0 +1,6 @@
+*
+!app/
+!app/*.py
+!app/dashboard.html
+**/__pycache__/
+**/*.pyc

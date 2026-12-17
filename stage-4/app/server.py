@@ -1,0 +1,149 @@
+"""Threaded HTTP transport. Request I/O stays outside the state lock."""
+import os
+import sys
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote
+
+from . import validation
+from .storage import Journal, Projection, encode, unpack
+from .validation import Fault, check, decode
+
+DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
+
+
+def protected(store, method, path, query, headers, raw):
+    fleet = store.state.fleet
+    auth = headers.get_all("Authorization", [])
+    scheme, _, token = auth[0].partition(" ") if len(auth) == 1 else ("", "", "")
+    caller = fleet.callers.get(token)
+    if scheme.lower() != "bearer" or caller is None:
+        raise Fault(401, "unauthenticated")
+    role, team = caller
+    action, target = validation.resolve(fleet, method, path, role, team)
+    if method == "POST":
+        keys = headers.get_all("Idempotency-Key", [])
+        check(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
+        body = decode(raw)
+        validation.mutation(action, body)
+        return store.write(caller, keys[0], path, action, target, body)
+    if raw:
+        validation.fields(decode(raw), "")
+    params = parse_qs(query, keep_blank_values=True)
+    if action == "exposures":
+        did = params.get("deployment_id", [None])[0]
+        if did is not None:
+            fleet.require_deployment(did, team)
+        result = fleet.exposures(team, did, *validation.page(params), day=validation.as_of(params, fleet))
+    elif action == "deployment":
+        result = fleet.deployment(target, day=validation.as_of(params, fleet))
+    elif action == "advisory":
+        result = fleet.advisory(target)
+    else:
+        result = fleet.summary(validation.as_of(params, fleet))
+    return 200, encode(result)
+
+
+def dispatch(store, method, url, headers, raw):
+    path, _, query = url.partition("?")
+    path = unquote(path)
+    if method == "GET" and path == "/dashboard":
+        return 200, DASHBOARD
+    if method == "GET" and path == "/health":
+        return 200, b'{"status":"ok"}'
+    if method == "POST" and path in ("/_test/reset", "/_test/import"):
+        body = decode(raw)
+        if path == "/_test/reset":
+            validation.reset(body)
+            projection, records = Projection(body), [encode(body)]
+        else:
+            projection, records = unpack(body)
+        with store.lock:
+            store.replace(projection, records)
+        return 204, b""
+    with store.lock:
+        if method == "GET" and path == "/_test/export":
+            return 200, encode(store.state.export())
+        status, payload = protected(store, method, path, query, headers, raw)
+    # A saved reply owns immutable references. Expand once without blocking
+    # unrelated reads and writes, even if another request resets the fleet.
+    return status, payload if isinstance(payload, bytes) else payload.wire()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 15
+
+    def log_message(self, *args):
+        pass
+
+    def read_body(self):
+        lengths = self.headers.get_all("Content-Length", [])
+        transfer = self.headers.get("Transfer-Encoding", "").lower()
+        try:
+            if transfer:
+                if lengths or transfer != "chunked":
+                    raise ValueError()
+                raw = bytearray()
+                while True:
+                    size = int(self.rfile.readline(8192).split(b";", 1)[0], 16)
+                    if size < 0:
+                        raise ValueError()
+                    if size == 0:
+                        while self.rfile.readline(8192) not in (b"\r\n", b""):
+                            pass
+                        return bytes(raw)
+                    raw.extend(self.rfile.read(size))
+                    if self.rfile.read(2) != b"\r\n":
+                        raise ValueError()
+            if len(lengths) > 1 or lengths and not lengths[0].isdigit():
+                raise ValueError()
+            return self.rfile.read(int(lengths[0])) if lengths else b""
+        except (ValueError, OverflowError):
+            self.close_connection = True
+            return b"!"
+
+    def serve(self):
+        try:
+            status, payload = dispatch(self.server.store, self.command, self.path,
+                                       self.headers, self.read_body())
+        except Fault as exc:
+            status, result = exc.response()
+            payload = encode(result)
+        except Exception:
+            traceback.print_exc()
+            status = 500
+            payload = encode({"error": {"code": "internal_error", "message": "Request failed"}})
+        self.send_response(status)
+        if status != 204:
+            content_type = "text/html; charset=utf-8" if payload is DASHBOARD else "application/json"
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            if payload is DASHBOARD:
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; connect-src 'self'; img-src data:; "
+                                 "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                                 "form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if payload:
+            self.wfile.write(payload)
+
+    do_GET = do_POST = serve
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
+if __name__ == "__main__":
+    # The API defines no upper bound on a day.
+    sys.set_int_max_str_digits(0)
+    directory = Path(os.getenv("DATA_DIR", "data"))
+    directory.mkdir(exist_ok=True, parents=True)
+    journal = Journal(directory / "fleet.sqlite3")
+    with Server(("0.0.0.0", int(os.getenv("PORT", "8080"))), Handler) as http:
+        http.store = journal
+        http.serve_forever()
