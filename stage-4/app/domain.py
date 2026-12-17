@@ -1,5 +1,5 @@
 """Fleet projection. All public operations run under the journal's writer lock."""
-from bisect import bisect_left, bisect_right, insort
+from bisect import bisect_right, insort
 from collections import defaultdict
 
 from . import planner
@@ -146,35 +146,42 @@ class Fleet:
         cache_key = day, boundary
         if cache_key not in summaries:
             count = overdue = exploited = risk = 0
-            flags = self.history.flag_seqs
-            epoch = (bisect_right(self.history.severity_days, day),
-                     len(flags) if boundary is None else bisect_left(flags, boundary))
-            factors = {}
-            for aid in self.advisories:
+            # Build risk factors once for the whole fleet. Each bit plane
+            # contains the advisories with that binary digit of severity set.
+            deadlines = defaultdict(int)
+            planes = [0] * 7  # severity is an integer from 0 through 100
+            active = 0
+            for aid, bit in self.history.bits.items():
                 severity = self.history.severity(aid, day)
-                factors[aid] = grace(severity), self._flag(aid, boundary), severity
+                deadlines[grace(severity)] |= bit
+                flag = self._flag(aid, boundary)
+                if flag is not None and flag <= day:
+                    active |= bit
+                for i in range(severity.bit_length()):
+                    if severity & (1 << i):
+                        planes[i] |= bit
+            weights = [(1 << i, mask) for i, mask in enumerate(planes) if mask]
             for did in self.sorted_ids:
                 view = self.history.snapshot(did, day, boundary)
+                if not view.opened:
+                    continue
+                exposed, late = self.history.masks(view.opened, day, deadlines)
                 count += len(view.opened)
-                if len(view.opened) >= 64:
-                    late, active, score = self.history.totals(view.opened, day, factors, epoch)
-                    overdue += late
-                    exploited += active
-                else:
-                    score = 0
-                    for aid, opened in view.opened.items():
-                        delay, flag, severity = factors[aid]
-                        late = day > opened + delay
-                        active = flag is not None and flag <= day
-                        overdue += late
-                        exploited += active
-                        score += severity * (10 if active else 1) * (5 if late else 1)
+                exploited += (exposed & active).bit_count()
                 for aid in self.acceptances.get(did, ()):
                     if aid in view.opened and self.accepted_until(did, aid, day) is not None:
-                        delay, flag, severity = factors[aid]
-                        late = day > view.opened[aid] + delay
-                        overdue -= late
-                        score -= severity * (10 if flag is not None and flag <= day else 1) * (5 if late else 1)
+                        exposed &= ~self.history.bits[aid]
+                late &= exposed
+                overdue += late.bit_count()
+                # Multipliers 5 and 10 contribute increments of 4 and 9,
+                # plus 36 when both apply. Accepted exposures weigh zero.
+                score = 0
+                for weight, mask in weights:
+                    base = mask & exposed
+                    due = mask & late
+                    score += weight * (base.bit_count() + 4 * due.bit_count()
+                                       + 9 * (base & active).bit_count()
+                                       + 36 * (due & active).bit_count())
                 risk += view.criticality * score
             if len(summaries) >= 512:
                 summaries.popitem(last=False)
@@ -516,7 +523,6 @@ class Fleet:
                     conflict("already_exploited")
                 adv["exploited_day"] = since
                 self.history.flags[target] = self.seq
-                self.history.flag_seqs.append(self.seq)
             else:
                 self._revise(target, body, action == "withdrawal")
             result = self.advisory(target)

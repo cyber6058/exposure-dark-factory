@@ -55,15 +55,12 @@ class History:
         self.events = []
         self.coverage = OrderedDict()
         self.flags = {}
-        self.severity_days = []
-        self.flag_seqs = []
+        self.bits = {}
         self.rows = {d: [Snapshot(0, dep["criticality"], dep["windows"], None, {}, {}, {})]
                      for d, dep in deployments.items()}
         self.pages = OrderedDict()
         self.summaries = OrderedDict()
         self.origins = {}
-        self.groups = {}
-        self.weights = OrderedDict()
         self.shared = OrderedDict()
 
     def newly_opened(self, members, day):
@@ -126,8 +123,8 @@ class History:
         """Revision times are monotone. An empty range list marks withdrawal."""
         ranges = adv["ranges"] if adv["withdrawn_day"] is None else ()
         prior = self.revisions[aid]
-        if prior and prior[-1][2] != adv["severity"]:
-            self.severity_days.append(day)
+        if not prior:
+            self.bits[aid] = 1 << len(self.bits)
         # A severity-only edit changes deadlines and weights, never membership.
         if not prior or prior[-1][1] != ranges:
             self.events.append(((day, seq), (adv["ecosystem"], adv["package"]), aid, ranges))
@@ -239,48 +236,27 @@ class History:
             self.pages[key] = index
         return self.pages[key].get(ecosystem, ())
 
-    def totals(self, opened, day, factors, epoch):
-        """Cache a step function for each large, unchanged exposure set.
+    def masks(self, opened, day, deadlines):
+        """Index exposure starts independently of feed and knowledge changes.
 
-        A deadline multiplies the base by five. Exploitation multiplies it
-        by ten. When both apply the two increments interact by 4 * 9.
+        Bit i always identifies the same advisory. A prefix contains those
+        open advisories that started strictly before a given deadline cut.
         """
-        # Independent scans and publications can build the same timeline
-        # in many distinct dicts. Group equal maps once, before computing
-        # weights for each combination of severity and flag knowledge.
         identity = id(opened)
         if identity not in self.origins:
+            buckets = {}
+            for aid, start in opened.items():
+                buckets[start] = buckets.get(start, 0) | self.bits[aid]
+            dates = sorted(buckets)
+            prefix = [0]
+            for start in dates:
+                prefix.append(prefix[-1] | buckets[start])
             if len(self.origins) >= 1200:
                 self.origins.clear()
-                self.groups.clear()
-                self.weights.clear()
-            group = self.groups.setdefault(frozenset(opened.items()), object())
-            # Strong references prevent object identifiers being recycled.
-            # update() copies an indexed map before modifying it.
-            self.origins[identity] = opened, group
-        key = self.origins[identity][1], epoch
-        if key not in self.weights:
-            changes = {}
-            base = 0
-            for aid, start in opened.items():
-                delay, active, weight = factors[aid]
-                base += weight
-                due = start + delay + 1
-                late = changes.setdefault(due, [0, 0, 0])
-                late[0] += 1
-                late[2] += weight * 4
-                if active is not None:
-                    exploit = changes.setdefault(active, [0, 0, 0])
-                    exploit[1] += 1
-                    exploit[2] += weight * 9
-                    changes[max(due, active)][2] += weight * 36
-            points, values = [], [(0, 0, base)]
-            for when, (dl, de, dr) in sorted(changes.items()):
-                late, exploited, risk = values[-1]
-                points.append(when)
-                values.append((late + dl, exploited + de, risk + dr))
-            if len(self.weights) >= 900:
-                self.weights.popitem(last=False)
-            self.weights[key] = points, values
-        points, values = self.weights[key]
-        return values[bisect_right(points, day)]
+            # Keep the mapping alive. update() copies it before writing.
+            self.origins[identity] = opened, dates, prefix
+        _, dates, prefix = self.origins[identity]
+        late = 0
+        for delay, members in deadlines.items():
+            late |= members & prefix[bisect_left(dates, day - delay)]
+        return prefix[-1], late
