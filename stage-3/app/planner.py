@@ -1477,10 +1477,21 @@ def plan(
             if ep[0] != "plain":
                 eligible_deps_by_ep[ep].append(did)
 
-    def _commit_dep_moves(did: str, moves: dict) -> None:
+    def _commit_dep_moves(did: str, moves: dict) -> list[tuple[tuple[str, str], tuple]]:
+        """Commit `moves` on `did` and update `used_slots` / `paid_shared` as single source of truth."""
+        nonlocal used_slots
         _apply_moves_to_dep(did, moves, dep_running, dep_moved, dep_rev, needs, has_needs)
+        newly_paid: list[tuple[tuple[str, str], tuple]] = []
         for ep, vk in sorted(moves.items()):
             selected.append((did, ep[0], ep[1], texts_by_ep[ep][key_to_idx[ep][vk]]))
+            if ep[0] == "plain":
+                used_slots += 1
+            elif (ep, vk) not in paid_shared:
+                paid_shared.add((ep, vk))
+                paid_shared_by_ep[ep].append(vk)
+                used_slots += 1
+                newly_paid.append((ep, vk))
+        return newly_paid
 
     def _piggyback_exposed_only(target_eps: list[tuple[str, str]]) -> None:
         """Fast 0-slot piggyback for EXPOSED deployments touching newly paid `target_eps`."""
@@ -1714,9 +1725,6 @@ def plan(
             mems = active_shared_sigs.get(sig)
             if not mems:
                 continue
-            dc = sum(1 for it in sig if it not in paid_shared)
-            if dc > rem_slots:
-                continue
             rem_mems = [
                 m for m in mems
                 if not any(p in dep_moved[m[0]] for p in m[1])
@@ -1724,11 +1732,15 @@ def plan(
             if not rem_mems:
                 active_shared_sigs.pop(sig, None)
                 continue
+            actual_sig = frozenset((ep, vk) for m in rem_mems for ep, vk in m[1].items())
+            dc = sum(1 for it in actual_sig if it not in paid_shared)
+            if dc > rem_slots:
+                continue
             if dc == 0:
                 dsc = 1e30
             else:
                 today_m = [(m[2], m[3]) for m in rem_mems]
-                other_m = _other_mems_for_sig(sig)
+                other_m = _other_mems_for_sig(actual_sig)
                 pe = _pend_eta_for_mems(rem_mems)
                 dsc = _score_batch_defer_bits(today_m, other_m, pe, lam, mu0, dc) / dc
             sig_key = tuple(sorted((ep, vk) for ep, vk in sig))
@@ -1770,13 +1782,6 @@ def plan(
                     sg, ms = pl
                     if sg not in active_shared_sigs or sg in seen_shared_sigs:
                         continue
-                    ck = sum(1 for it in sg if it not in paid_shared)
-                    if ck == 0:
-                        # Free action — execute immediately outside tail DP!
-                        put_back.append(entry)
-                        break
-                    if ck > rem_slots:
-                        continue
                     rm = [
                         m for m in ms
                         if not any(p in dep_moved[m[0]] for p in m[1])
@@ -1785,9 +1790,17 @@ def plan(
                     if not rm:
                         active_shared_sigs.pop(sg, None)
                         continue
+                    actual_sg = frozenset((ep, vk) for m in rm for ep, vk in m[1].items())
+                    ck = sum(1 for it in actual_sg if it not in paid_shared)
+                    if ck == 0:
+                        # Free action — execute immediately outside tail DP!
+                        put_back.append((n_sc, 0, ti, 0, (sg, rm)))
+                        break
+                    if ck > rem_slots:
+                        continue
                     if len(rm) < len(ms) or ck != cc:
                         tm = [(m[2], m[3]) for m in rm]
-                        om = _other_mems_for_sig(sg)
+                        om = _other_mems_for_sig(actual_sg)
                         pe = _pend_eta_for_mems(rm)
                         sc_v = _score_batch_defer_bits(tm, om, pe, lam, mu0, ck) / ck
                         entry = (-sc_v, 0, ti, ck, (sg, rm))
@@ -1869,15 +1882,11 @@ def plan(
                             if d_ep not in moves:
                                 unblocked.add(d_ep)
             _commit_dep_moves(did, moves)
-            used_slots += c
             if used_slots < slots and unblocked:
                 _refresh_dep_plain_exposures(did, unblocked)
         else:
             sig, mems = payload
             if sig not in active_shared_sigs:
-                continue
-            c_new = sum(1 for item in sig if item not in paid_shared)
-            if c_new > rem_slots:
                 continue
 
             rem_mems = []
@@ -1894,6 +1903,11 @@ def plan(
                 active_shared_sigs.pop(sig, None)
                 continue
 
+            actual_sig = frozenset((ep, vk) for m in rem_mems for ep, vk in m[1].items())
+            c_new = sum(1 for item in actual_sig if item not in paid_shared)
+            if c_new > rem_slots:
+                continue
+
             if c_new == 0:
                 active_shared_sigs.pop(sig, None)
                 for m in rem_mems:
@@ -1905,7 +1919,7 @@ def plan(
 
             if len(rem_mems) < len(mems) or c_new != cached_c:
                 today_m = [(m[2], m[3]) for m in rem_mems]
-                other_m = _other_mems_for_sig(sig)
+                other_m = _other_mems_for_sig(actual_sig)
                 pe = _pend_eta_for_mems(rem_mems)
                 new_sc = _score_batch_defer_bits(today_m, other_m, pe, lam, mu0, c_new) / c_new
                 if heap and new_sc < -heap[0][0]:
@@ -1915,20 +1929,19 @@ def plan(
             active_shared_sigs.pop(sig, None)
             new_items = []
             new_eps = []
-            for ep, vk in sorted(sig):
-                if (ep, vk) not in paid_shared:
-                    paid_shared.add((ep, vk))
-                    paid_shared_by_ep[ep].append(vk)
-                    used_slots += 1
-                    new_items.append((ep, vk))
-                    new_eps.append(ep)
             for m in rem_mems:
                 did, moves_d = m[0], m[1]
                 if any(p in dep_moved[did] for p in moves_d):
                     continue
                 if has_needs and _first_broken_fast(dep_running[did], moves_d, needs, dep_rev[did]) is not None:
                     continue
-                _commit_dep_moves(did, moves_d)
+                add_c = sum(1 for ep, vk in moves_d.items() if (ep, vk) not in paid_shared)
+                if used_slots + add_c > slots:
+                    continue
+                paid_now = _commit_dep_moves(did, moves_d)
+                for it in paid_now:
+                    new_items.append(it)
+                    new_eps.append(it[0])
             if new_eps:
                 _piggyback_exposed_only(new_eps)
                 if used_slots < slots:
@@ -1954,24 +1967,18 @@ def plan(
                 continue
             if has_needs and _first_broken_fast(dep_running[did], moves, needs, dep_rev[did]) is not None:
                 continue
-            new_eps = []
-            for ep, vk in sorted(moves.items()):
-                if ep[0] == "plain":
-                    used_slots += 1
-                elif (ep, vk) not in paid_shared:
-                    paid_shared.add((ep, vk))
-                    paid_shared_by_ep[ep].append(vk)
-                    used_slots += 1
-                    new_eps.append(ep)
-            _commit_dep_moves(did, moves)
-            if new_eps:
-                _piggyback_exposed_only(new_eps)
+            paid_now = _commit_dep_moves(did, moves)
+            if paid_now:
+                _piggyback_exposed_only([it[0] for it in paid_now])
 
     if used_slots < slots:
         latest_fix: dict[str, object] = {}
         # Memoize exact Rule-4 infeasibility proofs across identical (eco-state, target-keys)
         # so unfixable max-volume dependency traps never exhaust SearchBudget!
         infeasible_r4: set[tuple] = set()
+        adv_tkeys_cache: dict[tuple[str, object], tuple] = {}
+        eco_state_cache: dict[tuple[str, str], tuple] = {}
+        eco_paid_cache: dict[str, tuple] = {}
         while used_slots < slots:
             before = len(selected)
             rem_now = slots - used_slots
@@ -2002,23 +2009,37 @@ def plan(
                             continue
                         moves = {ep: t_key}
                     else:
-                        idx0 = bisect.bisect_right(keys, cur)
-                        t_keys = tuple(
-                            k for k in keys[idx0:]
-                            if not any((lo is None or lo <= k) and (hi is None or k < hi) for lo, hi in adv_ranges)
-                        )
+                        tk_key = (aid, cur)
+                        t_keys = adv_tkeys_cache.get(tk_key)
+                        if t_keys is None:
+                            idx0 = bisect.bisect_right(keys, cur)
+                            t_keys = tuple(
+                                k for k in keys[idx0:]
+                                if not any((lo is None or lo <= k) and (hi is None or k < hi) for lo, hi in adv_ranges)
+                            )
+                            adv_tkeys_cache[tk_key] = t_keys
                         if not t_keys or t_keys in tried_tkeys:
                             continue
                         tried_tkeys.add(t_keys)
                         if eco_run_sig is None:
-                            run_d = dep_running[did]
-                            mov_d = dep_moved[did]
-                            eco_run_sig = tuple(sorted((p, v) for p, v in run_d.items() if p[0] == eco))
-                            eco_mov_sig = tuple(sorted(p for p in mov_d if p[0] == eco))
-                            eco_paid_sig = (
-                                () if eco == "plain"
-                                else tuple(sorted((p, v) for p, v in paid_shared if p[0] == eco))
-                            )
+                            es_k = (did, eco)
+                            cached_es = eco_state_cache.get(es_k)
+                            if cached_es is None:
+                                run_d = dep_running[did]
+                                mov_d = dep_moved[did]
+                                cached_es = (
+                                    tuple(sorted((p, v) for p, v in run_d.items() if p[0] == eco)),
+                                    tuple(sorted(p for p in mov_d if p[0] == eco)),
+                                )
+                                eco_state_cache[es_k] = cached_es
+                            eco_run_sig, eco_mov_sig = cached_es
+                            eco_paid_sig = eco_paid_cache.get(eco)
+                            if eco_paid_sig is None:
+                                eco_paid_sig = (
+                                    () if eco == "plain"
+                                    else tuple(sorted((p, v) for p, v in paid_shared if p[0] == eco))
+                                )
+                                eco_paid_cache[eco] = eco_paid_sig
                         proof_key = (ep, t_keys, eco_run_sig, eco_mov_sig, eco_paid_sig, rem_now)
                         if proof_key in infeasible_r4:
                             continue
@@ -2036,18 +2057,12 @@ def plan(
                         if moves is None:
                             infeasible_r4.add(proof_key)
                     if moves:
-                        new_eps = []
-                        for m_ep, m_vk in sorted(moves.items()):
-                            if m_ep[0] == "plain":
-                                used_slots += 1
-                            elif (m_ep, m_vk) not in paid_shared:
-                                paid_shared.add((m_ep, m_vk))
-                                paid_shared_by_ep[m_ep].append(m_vk)
-                                used_slots += 1
-                                new_eps.append(m_ep)
-                        _commit_dep_moves(did, moves)
-                        if new_eps:
-                            _piggyback_exposed_only(new_eps)
+                        paid_now = _commit_dep_moves(did, moves)
+                        eco_state_cache.pop((did, eco), None)
+                        if paid_now:
+                            eco_paid_cache.pop(eco, None)
+                            _piggyback_exposed_only([it[0] for it in paid_now])
+                            eco_state_cache.clear()
                         rem_now = slots - used_slots
                         break
             if len(selected) == before:
@@ -2115,24 +2130,17 @@ def plan(
                 if has_needs and _first_broken_fast(dep_running[did], {ep: tk}, needs, dep_rev[did]) is not None:
                     continue
                 _commit_dep_moves(did, {ep: tk})
-                used_slots += 1
             else:
                 ep, tk, dids = payload
                 is_new_slot = (ep, tk) not in paid_shared
                 if is_new_slot and used_slots + 1 > slots:
                     continue
-                added = False
                 for did in dids:
                     if ep in dep_moved[did]:
                         continue
                     if has_needs and _first_broken_fast(dep_running[did], {ep: tk}, needs, dep_rev[did]) is not None:
                         continue
                     _commit_dep_moves(did, {ep: tk})
-                    added = True
-                if added and is_new_slot:
-                    paid_shared.add((ep, tk))
-                    paid_shared_by_ep[ep].append(tk)
-                    used_slots += 1
 
     if has_needs and selected:
         # Final defensive Rule-3 check via shared app.rules.broken on touched deployments

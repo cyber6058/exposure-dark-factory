@@ -434,6 +434,53 @@ def test_crossing_ranges_3000_releases_with_deps():
     assert ms < 500.0, f"too slow: {ms:.1f} ms"
 
 
+def test_star_union_filtered_member_no_phantom_slot():
+    """Shared star-union with a previously-moved member must never phantom-charge an unused slot."""
+    k1, k2 = versions.parse("wren", "1.0.0"), versions.parse("wren", "2.0.0")
+    kp1, kp2 = versions.parse("plain", "1.0.0"), versions.parse("plain", "2.0.0")
+    el, ea, eb, ep = ("wren", "lib"), ("wren", "cli-a"), ("wren", "cli-b"), ("plain", "solo")
+    rels = {
+        el: [(k1, "1.0.0", []), (k2, "2.0.0", [])],
+        ea: [(k1, "1.0.0", [(el, (None, k2))]), (k2, "2.0.0", [(el, (k2, None))])],
+        eb: [(k1, "1.0.0", [(el, (None, k2))]), (k2, "2.0.0", [(el, (k2, None))])],
+        ep: [(kp1, "1.0.0", []), (kp2, "2.0.0", [])],
+    }
+    deps = {
+        "d1": {
+            "criticality": 5, "windows": [0], "frozen": False, "freezes": [],
+            "packages": {el: k1, ea: k1},
+            "requirements": {ea: [(el, (None, k2))]},
+        },
+        "d2": {
+            "criticality": 5, "windows": [0], "frozen": False, "freezes": [],
+            "packages": {el: k1, eb: k1},
+            "requirements": {eb: [(el, (None, k2))]},
+        },
+        "d3": {
+            "criticality": 1, "windows": [0], "frozen": False, "freezes": [],
+            "packages": {ep: kp1},
+            "requirements": {},
+        },
+    }
+    advs = {
+        "A1": {"ecosystem": "wren", "package": "lib", "ranges": [(k1, k2)],
+               "severity": 90, "likelihood": 800, "published_day": 0, "exploited_day": None},
+        "A2": {"ecosystem": "wren", "package": "cli-b", "ranges": [(k1, k2)],
+               "severity": 99, "likelihood": 900, "published_day": 0, "exploited_day": 0},
+        "A3": {"ecosystem": "plain", "package": "solo", "ranges": [(kp1, kp2)],
+               "severity": 20, "likelihood": 0, "published_day": 0, "exploited_day": None},
+    }
+    exps = [
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "wren", "package": "lib", "opened_day": 0, "fix_by": 7, "via": ["cli-a"]},
+        {"deployment_id": "d2", "advisory_id": "A1", "ecosystem": "wren", "package": "lib", "opened_day": 0, "fix_by": 7, "via": ["cli-b"]},
+        {"deployment_id": "d2", "advisory_id": "A2", "ecosystem": "wren", "package": "cli-b", "opened_day": 0, "fix_by": 7, "via": ["cli-b"]},
+        {"deployment_id": "d3", "advisory_id": "A3", "ecosystem": "plain", "package": "solo", "opened_day": 0, "fix_by": 90, "via": ["solo"]},
+    ]
+    for s in (1, 2, 3, 4):
+        out = _assert_contract(planner.plan, 0, s, deps, rels, advs, exps)
+        assert rules.slot_cost(out) == min(s, 4)
+
+
 def main():
     tests = [
         test_spec_stage3_bundle_example,
@@ -446,6 +493,7 @@ def main():
         test_max_volume_dependency_latency,
         test_unfixable_dep_traps_and_search_budget,
         test_crossing_ranges_3000_releases_with_deps,
+        test_star_union_filtered_member_no_phantom_slot,
     ]
     for fn in tests:
         t0 = time.perf_counter()
