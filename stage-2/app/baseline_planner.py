@@ -1,5 +1,5 @@
 """Section 14 reference policy and independent plan constraints."""
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 
 
 def contains(ranges, version):
@@ -38,84 +38,101 @@ def last_fix(versions, ranges):
     return None
 
 
-def candidates(day, deployments, releases, advisories, exposures, selected):
-    # Cache by advisory and installed version, shared across deployments.
-    targets = {}
-    for exposure in exposures:
-        did, aid = exposure["deployment_id"], exposure["advisory_id"]
-        dep, advisory = deployments[did], advisories[aid]
-        package = advisory["package"]
-        if (did, package) in selected or day % 7 not in dep["windows"]:
-            continue
-        current = dep["packages"][package]
-        key = aid, current
-        if key not in targets:
-            targets[key] = first_fix(releases[package], current, advisory["ranges"])
-        target = targets[key]
-        if target is not None:
-            weight = dep["criticality"] * advisory["severity"]
-            if advisory["exploited_day"] is not None and advisory["exploited_day"] <= day:
-                weight *= 10
-            if day > exposure["fix_by"]:
-                weight *= 5
-            yield -weight, did, aid, package, target
+def slot(did, pkg, key):
+    return (did if pkg[0] == "plain" else None, pkg, key)
+
+
+def eligible(dep, day):
+    return not dep["frozen"] and day % 7 in dep["windows"]
 
 
 def plan(day, slots, deployments, releases, advisories, exposures):
+    """Section 14. Once full, keep walking using only already paid targets."""
     if not slots:
         return []
-    selected = {}
-    rows = candidates(day, deployments, releases, advisories, exposures, selected)
-    for _, did, _, package, version in sorted(rows):
-        selected.setdefault((did, package), (did, package, version))
-        if len(selected) == slots:
-            break
+    ranked = []
+    all_keys = {p: [k for k, _ in rows] for p, rows in releases.items()}
+    texts = {p: dict(rows) for p, rows in releases.items()}
+    latest = {}
+    for exp in exposures:
+        did, aid = exp["deployment_id"], exp["advisory_id"]
+        dep, adv = deployments[did], advisories[aid]
+        if not eligible(dep, day):
+            continue
+        pkg = adv["ecosystem"], adv["package"]
+        if aid not in latest:
+            latest[aid] = last_fix(all_keys.get(pkg, ()), adv["ranges"])
+        if latest[aid] is None or latest[aid] <= dep["packages"][pkg]:
+            continue
+        weight = dep["criticality"] * adv["severity"]
+        if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
+            weight *= 10
+        ranked.append((-weight * (5 if day > exp["fix_by"] else 1), did, aid, pkg))
+
+    selected, paid, shared = {}, set(), {}
+    for _, did, aid, pkg in sorted(ranked):
+        if (did, pkg) in selected:
+            continue
+        choices = all_keys if len(paid) < slots else shared
+        target = first_fix(choices.get(pkg, ()), deployments[did]["packages"][pkg],
+                           advisories[aid]["ranges"])
+        if target is None:
+            continue
+        charge = slot(did, pkg, target)
+        if charge not in paid and pkg[0] != "plain":
+            insort(shared.setdefault(pkg, []), target)
+        paid.add(charge)
+        selected[did, pkg] = did, *pkg, texts[pkg][target]
     return list(selected.values())
 
 
 def guard(proposed, day, slots, deployments, releases, advisories, exposures):
-    """Keep legal proposals in order. Fill remaining slots with available fixes."""
-    selected = {}
+    """Validate independently, accepting shared upgrades even at capacity."""
     if not slots:
         return []
+    selected, paid = {}, set()
+    lookup = {p: {text: key for key, text in rows} for p, rows in releases.items()}
     for entry in proposed:
-        if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 4 or not all(
+                isinstance(x, str) for x in entry):
             continue
-        did, package, version = entry
-        if not isinstance(did, str) or not isinstance(package, str):
-            continue
+        did, eco, name, text = entry
+        pkg = eco, name
         dep = deployments.get(did)
-        if not dep or day % 7 not in dep["windows"] or package not in dep["packages"]:
+        if not dep or not eligible(dep, day) or (did, pkg) in selected:
             continue
-        if (type(version) is not tuple or len(version) != 3
-                or any(type(n) is not int for n in version)
-                or version <= dep["packages"][package] or version not in releases[package]):
+        target = lookup.get(pkg, {}).get(text)
+        current = dep["packages"].get(pkg)
+        if current is None or target is None or target <= current:
             continue
-        selected.setdefault((did, package), (did, package, version))
-        if len(selected) == slots:
-            return list(selected.values())
-    # Rule 4 requires any allowed closing upgrade. A released fix exists
-    # beyond the installed version exactly when the last fix is newer.
-    fixes = {}
-    for aid, adv in advisories.items():
-        package = adv["package"]
-        target = last_fix(releases.get(package, ()), adv["ranges"])
-        if target is not None:
-            fixes[aid] = package, target
-    if not fixes:
-        return list(selected.values())
-    for exposure in exposures:
-        fix = fixes.get(exposure["advisory_id"])
-        if fix is None:
+        charge = slot(did, pkg, target)
+        if len(paid) == slots and charge not in paid:
             continue
-        package, target = fix
-        did = exposure["deployment_id"]
-        if (did, package) in selected:
-            continue
-        dep = deployments[did]
-        if day % 7 not in dep["windows"] or target <= dep["packages"][package]:
-            continue
-        selected[did, package] = did, package, target
-        if len(selected) == slots:
-            break
+        paid.add(charge)
+        selected[did, pkg] = tuple(entry)
+    if len(paid) < slots:
+        # One search per advisory suffices even across thousands of deployments.
+        keys = {p: [k for k, _ in rows] for p, rows in releases.items()}
+        texts = {p: dict(rows) for p, rows in releases.items()}
+        fixes = {}
+        for aid, adv in advisories.items():
+            pkg = adv["ecosystem"], adv["package"]
+            target = last_fix(keys.get(pkg, ()), adv["ranges"])
+            if target is not None:
+                fixes[aid] = pkg, target
+        if fixes:
+            for exp in exposures:
+                fix = fixes.get(exp["advisory_id"])
+                if not fix:
+                    continue
+                pkg, target = fix
+                did = exp["deployment_id"]
+                dep = deployments[did]
+                if ((did, pkg) in selected or not eligible(dep, day)
+                        or target <= dep["packages"][pkg]):
+                    continue
+                selected[did, pkg] = did, *pkg, texts[pkg][target]
+                paid.add(slot(did, pkg, target))
+                if len(paid) == slots:
+                    break
     return list(selected.values())

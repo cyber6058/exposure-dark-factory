@@ -24,7 +24,7 @@ def protected(store, method, path, query, headers, raw):
         check(len(keys) == 1 and 1 <= len(keys[0]) <= 200)
         body = decode(raw)
         validation.mutation(action, body)
-        return store.write(role, keys[0], path, action, target, body)
+        return store.write(caller, keys[0], path, action, target, body)
     if raw:
         validation.fields(decode(raw), "")
     if action == "exposures":

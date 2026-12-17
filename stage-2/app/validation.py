@@ -1,11 +1,10 @@
 """Strict wire format checks. Domain conflicts are checked only after retries."""
 import json
 import re
-from functools import lru_cache
+from .versions import parse, ECOSYSTEMS
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
 
 
 class Fault(Exception):
@@ -53,15 +52,18 @@ def matches(pattern, value):
     check(type(value) is str and pattern.fullmatch(value))
 
 
-@lru_cache(maxsize=8192)
-def parse_version(value):
-    matches(VERSION, value)
-    return tuple(map(int, value.split(".")))
+def package(item):
+    matches(PACKAGE, item["package"])
+    eco = item.get("ecosystem", "plain")
+    check(eco in ECOSYSTEMS)
+    return eco, item["package"]
 
 
-def version(value):
-    check(type(value) is str)
-    return parse_version(value)
+def version(eco, value):
+    try:
+        return parse(eco, value)
+    except ValueError:
+        raise Fault() from None
 
 
 def windows(values):
@@ -97,7 +99,9 @@ def reset(body):
         windows(dep["windows"])
 
 
-def mutation(action, body):
+def mutation(action, body, legacy=False):
+    optional = "" if legacy else "ecosystem"
+    check(not legacy or action not in ("freezes", "yanks"))
     check(type(body) is dict)
     integer(body.get("day"))
     if action == "tokens":
@@ -108,21 +112,26 @@ def mutation(action, body):
             check(body["role"] in ("feed", "scanner"))
         else:
             matches(ID, body["team_id"])
-    elif action == "releases":
-        fields(body, "package version day")
-        matches(PACKAGE, body["package"])
-        version(body["version"])
+    elif action in ("releases", "yanks"):
+        fields(body, "package version day", optional)
+        eco, _ = package(body)
+        version(eco, body["version"])
+    elif action == "freezes":
+        fields(body, "deployment_id day from until")
+        matches(ID, body["deployment_id"])
+        integer(body["from"], body["day"])
+        integer(body["until"], body["from"])
     elif action == "advisories":
-        fields(body, "advisory_id package ranges severity likelihood day")
+        fields(body, "advisory_id package ranges severity likelihood day", optional)
         matches(ID, body["advisory_id"])
-        matches(PACKAGE, body["package"])
+        eco, _ = package(body)
         integer(body["severity"], 0, 100)
         integer(body["likelihood"], 0, 1000)
         ranges = body["ranges"]
         check(type(ranges) is list and 1 <= len(ranges) <= 10)
         for interval in ranges:
             fields(interval, "introduced fixed")
-            lo, hi = (version(v) if v is not None else None
+            lo, hi = (version(eco, v) if v is not None else None
                       for v in (interval["introduced"], interval["fixed"]))
             check(lo is None or hi is None or lo < hi)
     elif action == "exploited":
@@ -132,11 +141,11 @@ def mutation(action, body):
         check(type(body["packages"]) is list)
         seen = set()
         for item in body["packages"]:
-            fields(item, "package version")
-            matches(PACKAGE, item["package"])
-            version(item["version"])
-            check(item["package"] not in seen)
-            seen.add(item["package"])
+            fields(item, "package version", optional)
+            pkg = package(item)
+            version(pkg[0], item["version"])
+            check(pkg not in seen)
+            seen.add(pkg)
     elif action == "changes":
         fields(body, "day", "criticality windows")
         check(len(body) >= 2)
@@ -152,7 +161,7 @@ def mutation(action, body):
 
 
 def page(query):
-    for key in ("deployment_id", "limit", "after"):
+    for key in ("deployment_id", "limit", "after", "ecosystem"):
         if key in query:
             check(len(query[key]) == 1)
     raw_limit = query.get("limit", ["100"])[0]
@@ -165,10 +174,14 @@ def page(query):
         check(len(cursor) == 2)
         for item in cursor:
             matches(ID, item)
-    return int(significant), cursor
+    eco = query.get("ecosystem", [None])[0]
+    check(eco is None or eco in ECOSYSTEMS)
+    return int(significant), cursor, eco
 
 
 ROUTES = {
+    ("POST", "/yanks"): ("yanks", ("feed",)),
+    ("POST", "/freezes"): ("freezes", ("ops", "team")),
     ("POST", "/releases"): ("releases", ("feed",)),
     ("POST", "/advisories"): ("advisories", ("feed",)),
     ("POST", "/advisories/*/exploited"): ("exploited", ("feed",)),

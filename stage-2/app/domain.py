@@ -1,16 +1,15 @@
 """Fleet projection. All public operations run under the journal's writer lock."""
-from bisect import bisect_left, bisect_right
+from bisect import insort
 from collections import defaultdict
-from functools import lru_cache
 
 from . import planner
-from .baseline_planner import contains, last_fix, guard
-from .validation import Fault, check, parse_version
+from .baseline_planner import contains, last_fix, guard, eligible, slot
+from .validation import Fault, check
+from .versions import parse
 
 
-@lru_cache(maxsize=8192)
-def render(version):
-    return ".".join(map(str, version))
+def identity(item):
+    return item.get("ecosystem", "plain"), item["package"]
 
 
 def grace(severity):
@@ -34,10 +33,15 @@ class Fleet:
         self.callers = {v: k for k, v in self.credentials.items()}
         self.used = set(self.callers)
         self.deployments = {x["deployment_id"]: dict(criticality=x["criticality"],
-                            windows=x["windows"], packages={}) for x in initial["deployments"]}
+                            windows=x["windows"], packages={}, freezes=[], frozen=False) for x in initial["deployments"]}
         self.owners = {x["deployment_id"]: x["team_id"] for x in initial["deployments"]}
         self.sorted_ids = sorted(self.owners)
         self.last_scans = dict.fromkeys(self.owners)
+        self.scan_text = {did: {} for did in self.owners}
+        self.range_text = {}
+        # Scans may name withdrawn releases. Only active targets go to the planner.
+        self.catalog = defaultdict(dict)
+        self.yanked = set()
         self.releases = defaultdict(list)
         self.advisories = {}
         self.by_package = defaultdict(list)
@@ -54,31 +58,30 @@ class Fleet:
 
     def deployment(self, did):
         dep = self.deployments[did]
-        items = [{"package": p, "version": render(v)} for p, v in sorted(dep["packages"].items())]
-        return {"deployment": dict(dep, deployment_id=did, team_id=self.owners[did],
+        items = [dict(ecosystem=e, package=p, version=v)
+                 for (e, p), v in sorted(self.scan_text[did].items())]
+        return {"deployment": dict(criticality=dep["criticality"], windows=dep["windows"],
+                                   deployment_id=did, team_id=self.owners[did],
                                    last_scan_day=self.last_scans[did], packages=items)}
 
     def advisory(self, aid):
-        adv = self.advisories[aid]
-        ranges = [{"introduced": render(lo) if lo else None, "fixed": render(hi) if hi else None}
-                  for lo, hi in adv["ranges"]]
-        return {"advisory": dict(adv, advisory_id=aid, ranges=ranges)}
+        return {"advisory": dict(self.advisories[aid], advisory_id=aid, ranges=self.range_text[aid])}
 
-    def exposures(self, team, did_filter, limit, cursor):
+    def exposures(self, team, did_filter, limit, cursor, ecosystem=None):
         result = []
         for did in ([did_filter] if did_filter else self.sorted_ids):
             if did < cursor[0] or (team is not None and self.owners[did] != team):
                 continue
             opened = self.open[did]
             for aid in sorted(opened):
-                if (did, aid) <= cursor:
+                if aid <= cursor[1] and did == cursor[0]:
+                    continue
+                if ecosystem and opened[aid]["ecosystem"] != ecosystem:
                     continue
                 if len(result) == limit:
                     return {"exposures": result, "has_more": True}
                 adv, exp = self.advisories[aid], opened[aid]
-                pkg = adv["package"]
-                result.append(dict(exp, package=pkg,
-                                   version=render(self.deployments[did]["packages"][pkg]),
+                result.append(dict(exp, version=self.scan_text[did][identity(adv)],
                                    exploited=adv["exploited_day"] is not None,
                                    overdue=self.day > exp["fix_by"]))
         return {"exposures": result, "has_more": False}
@@ -103,7 +106,8 @@ class Fleet:
     def _open(self, did, aid, day):
         deadline = day + grace(self.advisories[aid]["severity"])
         self.open[did][aid] = dict(deployment_id=did, advisory_id=aid, opened_day=day,
-                                   fix_by=deadline)
+                                   ecosystem=self.advisories[aid]["ecosystem"],
+                                   package=self.advisories[aid]["package"], fix_by=deadline)
 
     def _affected(self, pkg, version):
         if version is None or pkg not in self.by_package:
@@ -115,15 +119,13 @@ class Fleet:
         return cache[version]
 
     def _scan(self, did, body):
-        new = {x["package"]: parse_version(x["version"]) for x in body["packages"]}
+        texts = {identity(x): x["version"] for x in body["packages"]}
+        new = {pkg: parse(pkg[0], text) for pkg, text in texts.items()}
         previous = self.deployments[did]["packages"]
         changed = [p for p in new.keys() | previous.keys() if new.get(p) != previous.get(p)]
         for pkg in changed:
-            if pkg in new:
-                versions = self.releases.get(pkg, ())
-                index = bisect_left(versions, new[pkg])
-                if index == len(versions) or versions[index] != new[pkg]:
-                    conflict("unknown_release")
+            if pkg in new and new[pkg] not in self.catalog.get(pkg, {}):
+                conflict("unknown_release")
         for pkg in changed:
             before = self._affected(pkg, previous.get(pkg))
             after = self._affected(pkg, new.get(pkg))
@@ -132,15 +134,18 @@ class Fleet:
             for aid in after - before:
                 self._open(did, aid, body["day"])
         self.deployments[did]["packages"] = new
+        self.scan_text[did] = texts
         self.last_scans[did] = body["day"]
 
     def _publish(self, body):
-        aid, pkg = body["advisory_id"], body["package"]
+        aid, pkg = body["advisory_id"], identity(body)
+        eco, name = pkg
         if aid in self.advisories:
             conflict("already_exists")
-        ranges = [(parse_version(i["introduced"]) if i["introduced"] else None,
-                   parse_version(i["fixed"]) if i["fixed"] else None) for i in body["ranges"]]
-        self.advisories[aid] = dict(package=pkg, ranges=ranges, severity=body["severity"],
+        self.range_text[aid] = body["ranges"]
+        ranges = [(parse(eco, i["introduced"]) if i["introduced"] else None,
+                   parse(eco, i["fixed"]) if i["fixed"] else None) for i in body["ranges"]]
+        self.advisories[aid] = dict(ecosystem=eco, package=name, ranges=ranges, severity=body["severity"],
                                     likelihood=body["likelihood"], published_day=body["day"],
                                     exploited_day=None)
         self.by_package[pkg].append(aid)
@@ -168,10 +173,11 @@ class Fleet:
         """A released target can close any one of the currently matching advisories."""
         answers = self.package_fixes[pkg]
         if current not in answers:
-            versions = self.releases[pkg]
+            rows = self.releases[pkg]
             answers[current] = False
-            if versions[-1] > current and pkg in self.by_package:
+            if rows and rows[-1][0] > current and pkg in self.by_package:
                 if pkg not in self.fixable:
+                    versions = [key for key, _ in rows]
                     self.fixable[pkg] = {
                         aid: target for aid in self.by_package[pkg]
                         if (target := last_fix(versions, self.advisories[aid]["ranges"])) is not None
@@ -182,43 +188,64 @@ class Fleet:
                                            for aid in self._affected(pkg, current) & fixes.keys())
         return answers[current]
 
-    def _verify_upgrades(self, day, slots, recorded):
-        """Check a recorded decision against the fleet at that point in the journal."""
+    def _verify_upgrades(self, day, slots, recorded, legacy):
+        """Check decisions against the fleet as it stood on the recorded day."""
         upgrades = recorded["plan"]["upgrades"]
-        check(type(upgrades) is list and len(upgrades) <= slots)
-        used = set()
+        check(type(upgrades) is list)
+        used, paid = set(), set()
         for item in upgrades:
-            check(type(item) is dict and len(item) == 3)
-            did, pkg = item["deployment_id"], item["package"]
+            check(type(item) is dict and len(item) == (3 if legacy else 4))
+            check(("ecosystem" in item) != legacy)
+            did, pkg = item["deployment_id"], identity(item)
             dep = self.deployments[did]
-            check(day % 7 in dep["windows"] and (did, pkg) not in used)
-            target = parse_version(item["version"])
-            check(target > dep["packages"][pkg])
-            versions = self.releases[pkg]
-            index = bisect_left(versions, target)
-            check(index < len(versions) and versions[index] == target)
+            check(eligible(dep, day) and (did, pkg) not in used)
+            target = parse(pkg[0], item["version"])
+            check(target > dep["packages"][pkg] and (pkg, target) not in self.yanked)
+            check(self.catalog[pkg][target] == item["version"])
             used.add((did, pkg))
-        if len(used) < slots:
+            paid.add(slot(did, pkg, target))
+        check(len(paid) <= slots)
+        if len(paid) < slots:
             for did, dep in self.deployments.items():
-                if day % 7 in dep["windows"] and self.open[did]:
+                if eligible(dep, day) and self.open[did]:
                     for pkg, current in dep["packages"].items():
                         check((did, pkg) in used or not self._has_fix(pkg, current))
         return upgrades
 
     def _upgrades(self, day, slots):
         if not slots or not any(
-                self.releases[pkg][-1] > current
-                for dep in self.deployments.values() if day % 7 in dep["windows"]
+                self.releases[pkg] and self.releases[pkg][-1][0] > current
+                for dep in self.deployments.values() if eligible(dep, day)
                 for pkg, current in dep["packages"].items()):
             return []
-        # Keep planner input order stable across Python hash seeds.
         exposures = [self.open[did][aid] for did in self.sorted_ids
                      for aid in sorted(self.open[did])]
         args = day, slots, self.deployments, self.releases, self.advisories, exposures
-        return [dict(deployment_id=did, package=pkg, version=render(version))
-                for did, pkg, version in guard(planner.plan(*args), *args)]
+        return [dict(deployment_id=did, ecosystem=eco, package=pkg, version=text)
+                for did, eco, pkg, text in guard(planner.plan(*args), *args)]
 
-    def apply(self, action, target, body, replay=False, recorded_plan=None):
+    def _release(self, body, yank):
+        pkg = identity(body)
+        key = parse(pkg[0], body["version"])
+        if yank:
+            if key not in self.catalog.get(pkg, {}):
+                conflict("unknown_release")
+            if (pkg, key) in self.yanked:
+                conflict("already_yanked")
+            text = self.catalog[pkg][key]
+            self.releases[pkg].remove((key, text))
+            self.yanked.add((pkg, key))
+        else:
+            if key in self.catalog[pkg]:
+                conflict("already_released")
+            text = body["version"]
+            self.catalog[pkg][key] = text
+            insort(self.releases[pkg], (key, text))
+        self.fixable.pop(pkg, None)
+        self.package_fixes.pop(pkg, None)
+        return dict(body, ecosystem=pkg[0], version=text)
+
+    def apply(self, action, target, body, replay=False, recorded_plan=None, team=None, legacy=False):
         """Check the state before modifying it. Replay skips the planner and response assembly."""
         day = body["day"]
         if day < self.day:
@@ -227,15 +254,14 @@ class Fleet:
         if action == "tokens":
             result = self._rotate(body)
         elif action == "releases":
-            versions = self.releases[body["package"]]
-            version = parse_version(body["version"])
-            index = bisect_right(versions, version)
-            if index and versions[index - 1] == version:
-                conflict("already_released")
-            versions.insert(index, version)
-            self.fixable.pop(body["package"], None)
-            self.package_fixes.pop(body["package"], None)
-            status, result = 201, {"release": body}
+            status, result = 201, {"release": self._release(body, False)}
+        elif action == "yanks":
+            result = {"yank": self._release(body, True)}
+        elif action == "freezes":
+            did = body["deployment_id"]
+            self.require_deployment(did, team)
+            self.deployments[did]["freezes"].append((body["from"], body["until"]))
+            status, result = 201, {"freeze": body}
         elif action == "advisories":
             self._publish(body)
             status, result = 201, self.advisory(body["advisory_id"])
@@ -256,9 +282,11 @@ class Fleet:
             if day in self.planned:
                 conflict("already_planned")
             if not replay:
+                for dep in self.deployments.values():
+                    dep["frozen"] = any(lo <= day <= hi for lo, hi in dep["freezes"])
                 slots = body["slots"]
                 upgrades = (self._upgrades(day, slots) if recorded_plan is None else
-                            self._verify_upgrades(day, slots, recorded_plan))
+                            self._verify_upgrades(day, slots, recorded_plan, legacy))
                 status, result = 201, {"plan": dict(body, upgrades=upgrades)}
             self.planned.add(day)
         else:
