@@ -2,6 +2,7 @@
 from bisect import bisect_right
 from collections import OrderedDict
 from typing import NamedTuple
+from types import MappingProxyType
 
 
 def roots(running, requirements):
@@ -43,6 +44,8 @@ class History:
         self.pages = OrderedDict()
         self.summaries = OrderedDict()
         self.weights = OrderedDict()
+        self.shared_day = None
+        self.shared = {}
 
     def snapshot(self, did, day):
         rows = self.rows[did]
@@ -56,9 +59,21 @@ class History:
         origins = last.opened
         if opened or closed:
             if len(closed) == len(origins):
-                origins = dict.fromkeys(opened, day)
+                # Fleet-wide rollouts often give many deployments exactly
+                # the same set of new exposures. Share immutable day maps.
+                if len(opened) < 16:
+                    origins = dict.fromkeys(opened, day)
+                else:
+                    if self.shared_day != day:
+                        self.shared.clear()
+                        self.shared_day = day
+                    members = frozenset(opened)
+                    if members not in self.shared:
+                        self.shared[members] = MappingProxyType(dict.fromkeys(members, day))
+                    origins = self.shared[members]
             else:
-                if day != last.day or (len(rows) > 1 and rows[-2].opened is origins):
+                if (day != last.day or isinstance(origins, MappingProxyType)
+                        or (len(rows) > 1 and rows[-2].opened is origins)):
                     origins = origins.copy()
                 for aid in closed:
                     del origins[aid]

@@ -55,6 +55,7 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(list)
         self.affected = defaultdict(dict)
+        self.deltas = defaultdict(dict)
         self.fixable = {}
         self.package_fixes = defaultdict(dict)
         self.plan_rows = {}
@@ -158,6 +159,18 @@ class Fleet:
                                        if contains(self.advisories[aid]["ranges"], version))
         return cache[version]
 
+    def _delta(self, pkg, old, new):
+        """Version transitions share advisory deltas until the next publication."""
+        cache = self.deltas[pkg]
+        pair = old, new
+        if pair not in cache:
+            before = self._affected(pkg, old)
+            after = self._affected(pkg, new)
+            if len(cache) >= 256:
+                cache.clear()
+            cache[pair] = after - before, before - after
+        return cache[pair]
+
     def _scan(self, did, body, scan):
         if scan is None:
             texts = {identity(x): x["version"] for x in body["packages"]}
@@ -170,12 +183,15 @@ class Fleet:
         for pkg in changed:
             if pkg in new and new[pkg] not in self.catalog.get(pkg, {}):
                 conflict("unknown_release")
-        opened, closed = [], []
-        for pkg in changed:
-            before = self._affected(pkg, previous.get(pkg))
-            after = self._affected(pkg, new.get(pkg))
-            closed.extend(before - after)
-            opened.extend(after - before)
+        if len(changed) == 1:
+            p = changed[0]
+            opened, closed = self._delta(p, previous.get(p), new.get(p))
+        else:
+            opened, closed = [], []
+            for p in changed:
+                added, removed = self._delta(p, previous.get(p), new.get(p))
+                opened.extend(added)
+                closed.extend(removed)
         self.deployments[did]["packages"] = new
         if changed:
             self._graph(did)
@@ -204,6 +220,7 @@ class Fleet:
                                     exploited_day=None)
         self.by_package[pkg].append(aid)
         self.affected.pop(pkg, None)
+        self.deltas.pop(pkg, None)
         self.fixable.pop(pkg, None)
         self.package_fixes.pop(pkg, None)
         for did, dep in self.deployments.items():
