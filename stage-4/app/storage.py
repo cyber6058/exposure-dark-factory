@@ -233,7 +233,9 @@ class Projection:
             # generating historical plans and responses during crash recovery.
             action = path.rsplit("/", 1)[1]
             target = path.split("/")[2] if path.count("/") == 3 else None
-            self.fleet.apply(action, target, body, replay=True, team=team, scan=scan)
+            plan = json.loads(response) if action == "plans" else None
+            self.fleet.apply(action, target, body, replay=True, team=team, scan=scan,
+                             recorded_plan=plan, legacy=legacy)
         compact = not legacy and path == "/plans" and status == 201
         self.remember(caller, key, request, status, response, compact, scan)
         self.append(record)

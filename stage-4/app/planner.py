@@ -582,7 +582,13 @@ def _apply_moves_to_dep(
             mov.add(p)
 
 
-def plan(
+def plan(day, slots, deployments, releases, advisories, exposures, outcomes=()):
+    """Stage 4 adapter. Outcomes describe the preceding fourteen days."""
+    active = [e for e in exposures if e.get("accepted_until") is None]
+    return _stage_three(day, slots, deployments, releases, advisories, active)
+
+
+def _stage_three(
     day: int,
     slots: int,
     deployments: dict,

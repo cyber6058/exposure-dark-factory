@@ -115,6 +115,8 @@ class Selection:
     def candidates(self, exposures):
         latest = {}
         for exp in exposures:
+            if exp.get("accepted_until") is not None:
+                continue
             did, aid = exp["deployment_id"], exp["advisory_id"]
             if did not in self.running:
                 continue
@@ -128,7 +130,7 @@ class Selection:
                 yield did, aid, p, exp["fix_by"]
 
 
-def plan(day, slots, deployments, releases, advisories, exposures):
+def plan(day, slots, deployments, releases, advisories, exposures, outcomes=()):
     """Stage 3 §14. Repeat single-move walks, then add a minimum-size bundle."""
     if not slots:
         return []

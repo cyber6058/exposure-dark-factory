@@ -34,7 +34,7 @@ class Fleet:
         self.credentials.update({("team", x["team_id"]): x["token"] for x in initial["teams"]})
         self.callers = {v: k for k, v in self.credentials.items()}
         self.used = set(self.callers)
-        self.deployments = {x["deployment_id"]: dict(criticality=x["criticality"],
+        self.deployments = {x["deployment_id"]: dict(team_id=x["team_id"], criticality=x["criticality"],
                             windows=x["windows"], packages={}, requirements={}, freezes=[], frozen=False) for x in initial["deployments"]}
         self.owners = {x["deployment_id"]: x["team_id"] for x in initial["deployments"]}
         self.sorted_ids = sorted(self.owners)
@@ -61,6 +61,10 @@ class Fleet:
         self.complete = set()
         self.plan_rows = {}
         self.planned = set()
+        self.recent = {}
+        self.observed = defaultdict(list)
+        self.acceptances = defaultdict(dict)
+        self.seq = 0
 
     def require_deployment(self, did, team):
         if did not in self.owners or (team is not None and self.owners[did] != team):
@@ -84,7 +88,7 @@ class Fleet:
         pkg = identity(adv)
         return dict(deployment_id=did, advisory_id=aid, opened_day=start,
                     ecosystem=pkg[0], package=pkg[1], via=self.via[did][pkg],
-                    fix_by=start + grace(adv["severity"]))
+                    fix_by=start + grace(adv["severity"]), accepted_until=None)
 
     def _planner_rows(self, did):
         """Rebuild missing rows lazily after a graph change or journal replay."""
@@ -337,6 +341,23 @@ class Fleet:
                 self.complete.add(proof)
         return upgrades
 
+    def _outcomes(self, day):
+        """Only scans later in valid time can confirm a move, even if delivered late."""
+        results = []
+        for when, (seq, refs) in self.recent.items():
+            if when < day - 14:
+                continue
+            for ref in refs:
+                index, dep = divmod(ref, len(self.sorted_ids))
+                pkg, key, text = self.release_rows[index]
+                did = self.sorted_ids[dep]
+                confirmed = any(at > (when, seq) and pkg in seen and seen[pkg] >= key
+                                for at, seen in self.observed[did])
+                results.append(dict(day=when, deployment_id=did, team_id=self.owners[did],
+                                    ecosystem=pkg[0], package=pkg[1], version=text,
+                                    confirmed=confirmed))
+        return results
+
     def _upgrades(self, day, slots):
         if not slots or not any(
                 self.releases[pkg] and self.releases[pkg][-1][0] > current
@@ -346,9 +367,10 @@ class Fleet:
         exposures = []
         for did in self.sorted_ids:
             exposures.extend(self._planner_rows(did))
-        args = day, slots, self.deployments, self.releases, self.advisories, exposures
+        active = {aid: a for aid, a in self.advisories.items() if a.get("withdrawn_day") is None}
+        args = day, slots, self.deployments, self.releases, active, exposures
         with search_budget() as budget:
-            proposed = planner.plan(*args)
+            proposed = planner.plan(*args, self._outcomes(day))
             budget.required = True
             checked = guard(proposed, *args)
         return [self._pack(did, (eco, pkg), text) for did, eco, pkg, text in checked]
@@ -391,6 +413,7 @@ class Fleet:
               legacy=False, scan=None):
         """Check the state before modifying it. Replay skips the planner and response assembly."""
         day = body["day"]
+        self.seq += 1
         if day < self.day:
             conflict("stale_time")
         status, result = 200, None
@@ -418,6 +441,10 @@ class Fleet:
         elif action in ("scans", "changes"):
             if action == "scans":
                 self._scan(target, body, scan)
+                recent = self.observed[target]
+                recent.append(((day, self.seq), self.deployments[target]["packages"]))
+                if len(recent) > 15:
+                    recent[:] = [row for row in recent if row[0][0] >= self.day - 14]
             else:
                 self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
                 self.history.update(target, day, self)
@@ -433,6 +460,13 @@ class Fleet:
                 upgrades = (self._upgrades(day, slots) if recorded_plan is None else
                             self._verify_upgrades(day, slots, recorded_plan, legacy))
                 status, result = 201, {"plan": dict(body, upgrades=upgrades)}
+            else:
+                upgrades = recorded_plan["plan"]["upgrades"]
+            if legacy:
+                upgrades = [self._pack(u["deployment_id"], ("plain", u["package"]), u["version"])
+                            for u in upgrades]
+            self.recent = {d: row for d, row in self.recent.items() if d > day - 14}
+            self.recent[day] = self.seq, upgrades
             self.planned.add(day)
         else:
             raise Fault()
