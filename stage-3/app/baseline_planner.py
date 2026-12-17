@@ -1,4 +1,5 @@
 """Section 14 reference policy and independent plan constraints."""
+from .rules import broken, closing_set, requirements
 from bisect import bisect_left, bisect_right, insort
 
 
@@ -46,93 +47,163 @@ def eligible(dep, day):
     return not dep["frozen"] and day % 7 in dep["windows"]
 
 
+def _fixes(keys, current, ranges):
+    return (v for v in keys[bisect_right(keys, current):] if not contains(ranges, v))
+
+
+class Selection:
+    """A partial plan and the complete prospective state of each deployment."""
+
+    def __init__(self, day, slots, deployments, releases, advisories):
+        self.day = day
+        self.slots = slots
+        self.releases = releases
+        self.advisories = advisories
+        self.needs = requirements(deployments, releases)
+        self.keys = {p: [k for k, _, _ in rows] for p, rows in releases.items()}
+        self.text = {p: {k: t for k, t, _ in rows} for p, rows in releases.items()}
+        self.running = {d: dep["packages"].copy() for d, dep in deployments.items()
+                        if eligible(dep, day)}
+        self.moved = {d: set() for d in self.running}
+        self.shared = {}
+        self.paid = set()
+        self.output = []
+
+    def add(self, did, changes):
+        for p, v in changes.items():
+            if p[0] == "plain":
+                self.slots -= 1
+            elif (p, v) not in self.paid:
+                self.slots -= 1
+                self.paid.add((p, v))
+                insort(self.shared.setdefault(p, []), v)
+            self.moved[did].add(p)
+            self.running[did][p] = v
+            self.output.append((did, *p, self.text[p][v]))
+
+    def fix(self, did, aid, pkg, single=False, fewest=False):
+        running = self.running[did]
+        current = running[pkg]
+        ranges = self.advisories[aid]["ranges"]
+        versions = (self.keys if self.slots else self.shared).get(pkg, ())
+        target = first_fix(versions, current, ranges)
+        if target is None:
+            return None
+        if not self.needs:
+            return {pkg: target}
+        choices = _fixes(versions, current, ranges)
+        if single:
+            # Existing moves already satisfy rule 3. Only edges touching pkg
+            # can have changed as a result of this single additional move.
+            for v in choices:
+                if not broken({**running, pkg: v}, {pkg}, self.needs):
+                    return {pkg: v}
+            return None
+        return closing_set(running, self.moved[did], self.needs, self.releases,
+                           pkg, choices, self.slots, self.paid, fewest=fewest)
+
+    def candidates(self, exposures):
+        latest = {}
+        for exp in exposures:
+            did, aid = exp["deployment_id"], exp["advisory_id"]
+            if did not in self.running:
+                continue
+            adv = self.advisories[aid]
+            p = adv["ecosystem"], adv["package"]
+            if p in self.moved[did]:
+                continue
+            if aid not in latest:
+                latest[aid] = last_fix(self.keys.get(p, ()), adv["ranges"])
+            if latest[aid] is not None and latest[aid] > self.running[did][p]:
+                yield did, aid, p, exp["fix_by"]
+
+
 def plan(day, slots, deployments, releases, advisories, exposures):
-    """Section 14. Once full, keep walking using only already paid targets."""
+    """Stage 3 §14. Repeat single-move walks, then add a minimum-size bundle."""
     if not slots:
         return []
+    state = Selection(day, slots, deployments, releases, advisories)
     ranked = []
-    all_keys = {p: [k for k, _ in rows] for p, rows in releases.items()}
-    texts = {p: dict(rows) for p, rows in releases.items()}
-    latest = {}
-    for exp in exposures:
-        did, aid = exp["deployment_id"], exp["advisory_id"]
-        dep, adv = deployments[did], advisories[aid]
-        if not eligible(dep, day):
-            continue
-        pkg = adv["ecosystem"], adv["package"]
-        if aid not in latest:
-            latest[aid] = last_fix(all_keys.get(pkg, ()), adv["ranges"])
-        if latest[aid] is None or latest[aid] <= dep["packages"][pkg]:
-            continue
-        weight = dep["criticality"] * adv["severity"]
+    for did, aid, p, due in state.candidates(exposures):
+        adv = advisories[aid]
+        weight = deployments[did]["criticality"] * adv["severity"]
         if adv["exploited_day"] is not None and adv["exploited_day"] <= day:
             weight *= 10
-        ranked.append((-weight * (5 if day > exp["fix_by"] else 1), did, aid, pkg))
-
-    selected, paid, shared = {}, set(), {}
-    for _, did, aid, pkg in sorted(ranked):
-        if (did, pkg) in selected:
+        ranked.append((-weight * (5 if day > due else 1), did, aid, p))
+    ranked.sort()
+    while ranked:
+        changed = False
+        retry = []
+        for row in ranked:
+            _, did, aid, pkg = row
+            if pkg in state.moved[did]:
+                continue
+            move = state.fix(did, aid, pkg, single=True)
+            if move:
+                state.add(did, move)
+                changed = True
+            else:
+                retry.append(row)
+        ranked = retry
+        if changed:
             continue
-        choices = all_keys if len(paid) < slots else shared
-        target = first_fix(choices.get(pkg, ()), deployments[did]["packages"][pkg],
-                           advisories[aid]["ranges"])
-        if target is None:
-            continue
-        charge = slot(did, pkg, target)
-        if charge not in paid and pkg[0] != "plain":
-            insort(shared.setdefault(pkg, []), target)
-        paid.add(charge)
-        selected[did, pkg] = did, *pkg, texts[pkg][target]
-    return list(selected.values())
+        for _, did, aid, pkg in ranked:
+            move = state.fix(did, aid, pkg, fewest=True)
+            if move:
+                state.add(did, move)
+                break
+        else:
+            break
+    return state.output
 
 
 def guard(proposed, day, slots, deployments, releases, advisories, exposures):
-    """Validate independently, accepting shared upgrades even at capacity."""
+    """Preserve valid order, drop conflicting moves, then check exact rule 4."""
     if not slots:
         return []
-    selected, paid = {}, set()
-    lookup = {p: {text: key for key, text in rows} for p, rows in releases.items()}
-    for entry in proposed:
-        if not isinstance(entry, (tuple, list)) or len(entry) != 4 or not all(
-                isinstance(x, str) for x in entry):
+    state = Selection(day, slots, deployments, releases, advisories)
+    lookup = {p: {t: k for k, t, _ in rows} for p, rows in releases.items()}
+    seen, charges, accepted = set(), set(), []
+    groups = {}
+    for item in proposed:
+        if not isinstance(item, (tuple, list)) or len(item) != 4 or not all(
+                isinstance(x, str) for x in item):
             continue
-        did, eco, name, text = entry
-        pkg = eco, name
-        dep = deployments.get(did)
-        if not dep or not eligible(dep, day) or (did, pkg) in selected:
+        did, eco, name, text = item
+        p = eco, name
+        current = state.running.get(did, {}).get(p)
+        target = lookup.get(p, {}).get(text)
+        if current is None or target is None or target <= current or (did, p) in seen:
             continue
-        target = lookup.get(pkg, {}).get(text)
-        current = dep["packages"].get(pkg)
-        if current is None or target is None or target <= current:
+        charge = slot(did, p, target)
+        if len(charges) >= slots and charge not in charges:
             continue
-        charge = slot(did, pkg, target)
-        if len(paid) == slots and charge not in paid:
-            continue
-        paid.add(charge)
-        selected[did, pkg] = tuple(entry)
-    if len(paid) < slots:
-        # One search per advisory suffices even across thousands of deployments.
-        keys = {p: [k for k, _ in rows] for p, rows in releases.items()}
-        texts = {p: dict(rows) for p, rows in releases.items()}
-        fixes = {}
-        for aid, adv in advisories.items():
-            pkg = adv["ecosystem"], adv["package"]
-            target = last_fix(keys.get(pkg, ()), adv["ranges"])
-            if target is not None:
-                fixes[aid] = pkg, target
-        if fixes:
-            for exp in exposures:
-                fix = fixes.get(exp["advisory_id"])
-                if not fix:
-                    continue
-                pkg, target = fix
-                did = exp["deployment_id"]
-                dep = deployments[did]
-                if ((did, pkg) in selected or not eligible(dep, day)
-                        or target <= dep["packages"][pkg]):
-                    continue
-                selected[did, pkg] = did, *pkg, texts[pkg][target]
-                paid.add(slot(did, pkg, target))
-                if len(paid) == slots:
+        seen.add((did, p))
+        charges.add(charge)
+        accepted.append((did, p, target))
+        groups.setdefault(did, {})[p] = target
+    if state.needs:
+        for did, moves in groups.items():
+            while moves:
+                problem = broken({**state.running[did], **moves}, moves, state.needs)
+                if problem is None:
                     break
-    return list(selected.values())
+                holder, _, dep, _, _ = problem
+                del moves[holder if holder in moves else dep]
+    for did, p, v in accepted:
+        if p in groups[did]:
+            state.add(did, {p: v})
+    if state.slots:
+        # Each successful addition is permanent. Repeat to account for newly
+        # shared targets that can make an earlier bundle affordable.
+        while state.slots:
+            before = len(state.output)
+            for did, aid, pkg, _ in state.candidates(exposures):
+                moves = state.fix(did, aid, pkg)
+                if moves:
+                    state.add(did, moves)
+                    if not state.slots:
+                        break
+            if len(state.output) == before:
+                break
+    return state.output
