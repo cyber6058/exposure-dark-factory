@@ -1,6 +1,5 @@
 """Exact simultaneous upgrade checks on parsed ecosystem version keys."""
-from bisect import bisect_right
-from collections import defaultdict
+from bisect import bisect_left
 from .versions import parse
 
 
@@ -59,40 +58,73 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
     choice = {}
     best = None
     visits = 0
-    signatures = None
+    memo = set()
+    domains = {}
+    incoming = {}
+    effects = {}
 
     def edges(p, v):
         return needs(p, v) if callable(needs) else needs.get((p, v), ())
 
-    def equivalent_versions():
-        # Two targets are interchangeable when all potential incoming ranges
-        # agree, their outgoing requirements agree and their slot price agrees.
-        # Index boundaries once, lazily for searches that actually branch.
-        bounds = defaultdict(set)
+    def index():
         for p, current in running.items():
+            if p in moved:
+                continue
             versions = [current]
-            if p not in moved:
-                versions.extend(v for v, _, _ in releases.get(p, ()) if v > current)
-            for v in versions:
-                for q, interval in edges(p, v):
-                    bounds[q].update(x for x in interval if x is not None)
-        return {p: sorted(values) for p, values in bounds.items()}
+            versions.extend(v for v, _, _ in releases.get(p, ()) if v > current)
+            domains[p] = versions
+            for i, v in enumerate(versions):
+                for q, bounds in edges(p, v):
+                    incoming.setdefault(q, []).append((p, i, bounds))
 
-    def distinct(p, v, tried):
-        if signatures is None:
+    def effect(p, v):
+        # Bit i in a neighbor's mask means version i can coexist with (p,v).
+        # Intersect both directions. A missing required package cannot be added.
+        if (p, v) not in effects:
+            masks = {}
+            for q, (lo, hi) in edges(p, v):
+                if q not in running:
+                    return None
+                if q in domains:
+                    values = domains[q]
+                    start = 0 if lo is None else bisect_left(values, lo)
+                    end = len(values) if hi is None else bisect_left(values, hi)
+                    masks[q] = (1 << end) - (1 << start)
+            for q, i, bounds in incoming.get(p, ()):
+                if not holds(v, bounds):
+                    masks[q] = masks.get(q, -1) & ~(1 << i)
+            effects[p, v] = masks
+        return effects[p, v]
+
+    def redundant(left):
+        # Future feasibility depends only on the fixed set, remaining cost
+        # and which choices remain compatible at the boundary. Different
+        # interval spellings and paths to the same frontier share this state.
+        possible = {}
+        for p in fixed:
+            if any(q in fixed and not holds(state[q], bounds) for q, bounds in edges(p, state[p])):
+                return True
+            masks = effect(p, state[p])
+            if masks is None:
+                return True
+            for q, mask in masks.items():
+                if q in fixed:
+                    continue
+                allowed = possible.get(q, (1 << len(domains[q])) - 1) & mask
+                if not allowed:
+                    return True
+                possible[q] = allowed
+        marker = frozenset(fixed), left, frozenset(possible.items())
+        if marker in memo:
             return True
-        signature = (bisect_right(signatures.get(p, ()), v), tuple(edges(p, v)),
-                     (p, v) in paid)
-        if signature in tried:
-            return False
-        tried.add(signature)
-        return True
+        memo.add(marker)
+        return False
 
     def visit(pkg, version, left):
-        nonlocal best, visits, signatures
+        nonlocal best, visits
         visits += 1
         if visits == 16:
-            signatures = equivalent_versions()
+            index()
         if best is not None and len(choice) + 1 >= len(best):
             return False
         left -= pkg[0] == "plain" or (pkg, version) not in paid
@@ -108,12 +140,12 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
             stop = False
             owner, _, dep, bounds, _ = issue
             repair = dep if dep not in fixed else owner
-            if repair in running and repair not in fixed:
-                tried = set()
+            if (repair in running and repair not in fixed
+                    and (visits < 16 or not redundant(left))):
                 for target, _, _ in releases.get(repair, ()):
                     if target <= running[repair] or (repair == dep and not holds(target, bounds)):
                         continue
-                    if distinct(repair, target, tried) and visit(repair, target, left):
+                    if visit(repair, target, left):
                         stop = True
                         break
         state[pkg] = running[pkg]
@@ -122,8 +154,7 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
         return stop
 
     available = {v for v, _, _ in releases.get(key, ()) if v > running[key]}
-    tried = set()
     for target in targets:
-        if target in available and distinct(key, target, tried) and visit(key, target, remaining):
+        if target in available and visit(key, target, remaining):
             break
     return best
