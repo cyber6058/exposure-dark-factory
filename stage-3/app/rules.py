@@ -1,4 +1,6 @@
 """Exact simultaneous upgrade checks on parsed ecosystem version keys."""
+from bisect import bisect_right
+from collections import defaultdict
 from .versions import parse
 
 
@@ -56,9 +58,41 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
     state = dict(running)
     choice = {}
     best = None
+    visits = 0
+    signatures = None
+
+    def edges(p, v):
+        return needs(p, v) if callable(needs) else needs.get((p, v), ())
+
+    def equivalent_versions():
+        # Two targets are interchangeable when all potential incoming ranges
+        # agree, their outgoing requirements agree and their slot price agrees.
+        # Index boundaries once, lazily for searches that actually branch.
+        bounds = defaultdict(set)
+        for p, current in running.items():
+            versions = [current]
+            if p not in moved:
+                versions.extend(v for v, _, _ in releases.get(p, ()) if v > current)
+            for v in versions:
+                for q, interval in edges(p, v):
+                    bounds[q].update(x for x in interval if x is not None)
+        return {p: sorted(values) for p, values in bounds.items()}
+
+    def distinct(p, v, tried):
+        if signatures is None:
+            return True
+        signature = (bisect_right(signatures.get(p, ()), v), tuple(edges(p, v)),
+                     (p, v) in paid)
+        if signature in tried:
+            return False
+        tried.add(signature)
+        return True
 
     def visit(pkg, version, left):
-        nonlocal best
+        nonlocal best, visits, signatures
+        visits += 1
+        if visits == 16:
+            signatures = equivalent_versions()
         if best is not None and len(choice) + 1 >= len(best):
             return False
         left -= pkg[0] == "plain" or (pkg, version) not in paid
@@ -75,10 +109,11 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
             owner, _, dep, bounds, _ = issue
             repair = dep if dep not in fixed else owner
             if repair in running and repair not in fixed:
+                tried = set()
                 for target, _, _ in releases.get(repair, ()):
                     if target <= running[repair] or (repair == dep and not holds(target, bounds)):
                         continue
-                    if visit(repair, target, left):
+                    if distinct(repair, target, tried) and visit(repair, target, left):
                         stop = True
                         break
         state[pkg] = running[pkg]
@@ -87,7 +122,8 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
         return stop
 
     available = {v for v, _, _ in releases.get(key, ()) if v > running[key]}
+    tried = set()
     for target in targets:
-        if target in available and visit(key, target, remaining):
+        if target in available and distinct(key, target, tried) and visit(key, target, remaining):
             break
     return best
