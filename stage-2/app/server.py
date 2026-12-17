@@ -10,6 +10,9 @@ from . import validation
 from .storage import Journal, Projection, encode, unpack
 from .validation import Fault, check, decode
 
+DASHBOARD = Path(__file__).with_name("dashboard.html").read_bytes()
+
+
 def protected(store, method, path, query, headers, raw):
     fleet = store.state.fleet
     auth = headers.get_all("Authorization", [])
@@ -45,6 +48,8 @@ def protected(store, method, path, query, headers, raw):
 def dispatch(store, method, url, headers, raw):
     path, _, query = url.partition("?")
     path = unquote(path)
+    if method == "GET" and path == "/dashboard":
+        return 200, DASHBOARD
     if method == "GET" and path == "/health":
         return 200, b'{"status":"ok"}'
     if method == "POST" and path in ("/_test/reset", "/_test/import"):
@@ -110,7 +115,14 @@ class Handler(BaseHTTPRequestHandler):
             payload = encode({"error": {"code": "internal_error", "message": "Request failed"}})
         self.send_response(status)
         if status != 204:
-            self.send_header("Content-Type", "application/json")
+            content_type = "text/html; charset=utf-8" if payload is DASHBOARD else "application/json"
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            if payload is DASHBOARD:
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'none'; connect-src 'self'; img-src data:; "
+                                 "script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                                 "form-action 'none'; base-uri 'none'; frame-ancestors 'none'")
             self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         if payload:
