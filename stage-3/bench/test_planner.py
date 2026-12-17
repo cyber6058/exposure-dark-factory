@@ -1,5 +1,5 @@
-"""Invariant, ecosystem, freeze/yank, mutation-safety, permutation-invariance,
-fuzz, and adversarial latency tests for the Stage 2 planner."""
+"""Invariant, dependency-bundle, freeze/yank, mutation-safety, permutation-invariance,
+fuzz, and adversarial latency tests for the Stage 3 planner."""
 from __future__ import annotations
 
 import copy
@@ -9,16 +9,11 @@ import time
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent
-STAGE2_DIR = BENCH_DIR.parent
-if str(STAGE2_DIR) not in sys.path:
-    sys.path.insert(0, str(STAGE2_DIR))
+STAGE3_DIR = BENCH_DIR.parent
+if str(STAGE3_DIR) not in sys.path:
+    sys.path.insert(0, str(STAGE3_DIR))
 
-from app import baseline_planner, planner, versions  # noqa: E402
-
-
-def _slot_cost(upgrades: list[tuple[str, str, str, str]]) -> int:
-    shared = {(eco, pkg, versions.parse(eco, text)) for _, eco, pkg, text in upgrades if eco != "plain"}
-    return len(shared) + sum(1 for _, eco, _, _ in upgrades if eco == "plain")
+from app import baseline_planner, planner, rules, versions  # noqa: E402
 
 
 def _assert_contract(plan_fn, day, slots, deployments, releases, advisories, exposures):
@@ -28,10 +23,11 @@ def _assert_contract(plan_fn, day, slots, deployments, releases, advisories, exp
     out2 = plan_fn(day, slots, deployments, releases, advisories, exposures)
     assert out1 == out2, "planner is not deterministic!"
     assert isinstance(out1, list)
-    assert _slot_cost(out1) <= slots, f"exceeded slots: cost={_slot_cost(out1)} > {slots}"
+    assert rules.slot_cost(out1) <= slots, f"exceeded slots: cost={rules.slot_cost(out1)} > {slots}"
 
-    rel_map = {ep: {text: key for key, text in rows} for ep, rows in releases.items()}
+    rel_map = {ep: {text: key for key, text, _ in rows} for ep, rows in releases.items()}
     seen = set()
+    by_dep: dict[str, dict] = {}
     for item in out1:
         assert isinstance(item, tuple) and len(item) == 4
         did, eco, pkg, text = item
@@ -45,357 +41,417 @@ def _assert_contract(plan_fn, day, slots, deployments, releases, advisories, exp
         assert ep in dep["packages"], f"deployment {did} does not run {ep}"
         assert text in rel_map.get(ep, {}), f"target {text} not in active releases of {ep}"
         assert rel_map[ep][text] > dep["packages"][ep], f"target {text} not newer than installed"
+        by_dep.setdefault(did, {})[ep] = rel_map[ep][text]
+
+    needs = rules.requirements(deployments, releases)
+    for did, moves in by_dep.items():
+        merged = {**deployments[did]["packages"], **moves}
+        prob = rules.broken(merged, set(moves), needs)
+        assert prob is None, f"Rule 3 broken on {did}: {prob}"
 
     guarded = baseline_planner.guard(out1, day, slots, deployments, releases, advisories, exposures)
     assert guarded == out1, f"guard modified plan:\n  got:     {out1}\n  guarded: {guarded}"
     return out1
 
 
-def test_zero_slots_and_frozen():
-    k1 = versions.parse("heron", "1.0")
-    k2 = versions.parse("heron", "2.0")
-    deps = {
-        "d1": {"criticality": 5, "windows": [0], "frozen": False, "packages": {("heron", "liba"): k1}},
-        "d2": {"criticality": 5, "windows": [0], "frozen": True, "packages": {("heron", "liba"): k1}},
-    }
-    rels = {("heron", "liba"): [(k1, "1.0"), (k2, "2.0")]}
-    advs = {"A1": {"ecosystem": "heron", "package": "liba", "ranges": [(k1, k2)],
-                   "severity": 95, "likelihood": 900, "published_day": 0, "exploited_day": 0}}
-    exps = [
-        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "heron", "package": "liba", "opened_day": 0, "fix_by": 7},
-        {"deployment_id": "d2", "advisory_id": "A1", "ecosystem": "heron", "package": "liba", "opened_day": 0, "fix_by": 7},
-    ]
-    assert _assert_contract(planner.plan, 0, 0, deps, rels, advs, exps) == []
-    out = _assert_contract(planner.plan, 0, 5, deps, rels, advs, exps)
-    assert out == [("d1", "heron", "liba", "2.0")]
+def test_spec_stage3_bundle_example():
+    """Exact Stage 3 spec example: libz + api + worker simultaneous bundle, avoiding libz 2.0.0 trap."""
+    k10 = versions.parse("wren", "1.0.0")
+    k11 = versions.parse("wren", "1.1.0")
+    k20 = versions.parse("wren", "2.0.0")
+    k30 = versions.parse("wren", "3.0.0")
+    k40 = versions.parse("wren", "4.0.0")
 
+    ep_lib = ("wren", "libz")
+    ep_api = ("wren", "api")
+    ep_wrk = ("wren", "worker")
 
-def test_slot_sharing_and_free_piggyback():
-    """One slot upgrades exposed AND stale unexposed deployments of a shared ecosystem package."""
-    k1, k2, k3 = (versions.parse("wren", v) for v in ("1.0.0", "1.5.0+b1", "2.0.0+b9"))
-    kp1, kp2 = (versions.parse("plain", v) for v in ("1.0.0", "2.0.0"))
+    req_lt11 = [(ep_lib, (None, k11))]
+    req_ge11 = [(ep_lib, (k11, None))]
+    req_11_20 = [(ep_lib, (k11, k20))]
+    req_ge40 = [(ep_lib, (k40, None))]  # unreleased future trap
+
     deps = {
-        "d1": {"criticality": 4, "windows": [0], "frozen": False, "packages": {("wren", "libz"): k1, ("plain", "libz"): kp1}},
-        "d2": {"criticality": 4, "windows": [0], "frozen": False, "packages": {("wren", "libz"): k1}},
-        "d3": {"criticality": 4, "windows": [0], "frozen": False, "packages": {("wren", "libz"): k2}},
+        "d1": {
+            "criticality": 5, "windows": [0], "frozen": False, "freezes": [],
+            "packages": {ep_lib: k10, ep_api: k10, ep_wrk: k10},
+            "requirements": {ep_api: req_lt11, ep_wrk: req_lt11},
+        },
+        "d2": {
+            "criticality": 5, "windows": [0], "frozen": False, "freezes": [],
+            "packages": {ep_lib: k10, ep_api: k10, ep_wrk: k10},
+            "requirements": {ep_api: req_lt11, ep_wrk: req_lt11},
+        },
     }
     rels = {
-        ("wren", "libz"): [(k1, "1.0.0"), (k2, "1.5.0+b1"), (k3, "2.0.0+b9")],
-        ("plain", "libz"): [(kp1, "1.0.0"), (kp2, "2.0.0")],
+        ep_lib: [(k10, "1.0.0", []), (k11, "1.1.0", []), (k20, "2.0.0", [])],
+        ep_api: [(k10, "1.0.0", req_lt11), (k20, "2.0.0", req_ge11)],
+        ep_wrk: [(k10, "1.0.0", req_lt11), (k20, "2.0.0", req_11_20), (k30, "3.0.0", req_ge40)],
     }
     advs = {
-        "A1": {"ecosystem": "wren", "package": "libz", "ranges": [(k1, k2)],
-               "severity": 80, "likelihood": 200, "published_day": 0, "exploited_day": None},
-        "A2": {"ecosystem": "plain", "package": "libz", "ranges": [(kp1, kp2)],
-               "severity": 60, "likelihood": 100, "published_day": 0, "exploited_day": None},
+        "A1": {"ecosystem": "wren", "package": "libz", "ranges": [(None, k11)],
+               "severity": 95, "likelihood": 900, "published_day": 0, "exploited_day": 0},
     }
     exps = [
-        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "wren", "package": "libz", "opened_day": 0, "fix_by": 30},
-        {"deployment_id": "d2", "advisory_id": "A1", "ecosystem": "wren", "package": "libz", "opened_day": 0, "fix_by": 30},
-        {"deployment_id": "d1", "advisory_id": "A2", "ecosystem": "plain", "package": "libz", "opened_day": 0, "fix_by": 90},
+        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "wren", "package": "libz",
+         "opened_day": 0, "fix_by": 7, "via": ["api", "worker"]},
+        {"deployment_id": "d2", "advisory_id": "A1", "ecosystem": "wren", "package": "libz",
+         "opened_day": 0, "fix_by": 7, "via": ["api", "worker"]},
     ]
-    out = _assert_contract(planner.plan, 0, 1, deps, rels, advs, exps)
-    # 1 slot on wren/libz -> 2.0.0+b9 upgrades d1, d2, AND free-piggybacks unexposed stale d3!
-    assert _slot_cost(out) == 1
+    # 2 slots -> impossible (needs 3)
+    assert _assert_contract(planner.plan, 0, 2, deps, rels, advs, exps) == []
+    # 3 slots -> upgrades BOTH deployments together (6 upgrades for 3 shared slots!)
+    out = _assert_contract(planner.plan, 0, 3, deps, rels, advs, exps)
+    assert rules.slot_cost(out) == 3
     assert set(out) == {
-        ("d1", "wren", "libz", "2.0.0+b9"),
-        ("d2", "wren", "libz", "2.0.0+b9"),
-        ("d3", "wren", "libz", "2.0.0+b9"),
+        ("d1", "wren", "libz", "1.1.0"),
+        ("d1", "wren", "api", "2.0.0"),
+        ("d1", "wren", "worker", "2.0.0"),
+        ("d2", "wren", "libz", "1.1.0"),
+        ("d2", "wren", "api", "2.0.0"),
+        ("d2", "wren", "worker", "2.0.0"),
     }
 
 
-def test_yanked_installed_and_yanked_target():
-    """Deployment runs a yanked version (absent from active releases); planner jumps cleanly to non-yanked fix."""
-    k1 = versions.parse("crane", "1.0-1")
-    k_yanked = versions.parse("crane", "1.1-1")  # installed, but yanked (absent from releases!)
-    k2 = versions.parse("crane", "1.2-1")
+def test_yanked_running_release_with_requirements():
+    """Running yanked client still constrains library via dep['requirements'] (Rule 3)."""
+    k1 = versions.parse("plain", "1.0.0")
+    k2 = versions.parse("plain", "2.0.0")
+    ep_lib = ("plain", "liba")
+    ep_cli = ("plain", "cli")
+    req_lt2 = [(ep_lib, (None, k2))]
+
     deps = {
-        "d1": {"criticality": 5, "windows": [2], "frozen": False, "packages": {("crane", "liba"): k_yanked}},
-    }
-    rels = {("crane", "liba"): [(k1, "1.0-1"), (k2, "1.2-1")]}  # k_yanked excluded!
-    advs = {
-        "A1": {"ecosystem": "crane", "package": "liba", "ranges": [(k1, k2)],
-               "severity": 90, "likelihood": 500, "published_day": 0, "exploited_day": None},
-    }
-    exps = [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "crane", "package": "liba", "opened_day": 0, "fix_by": 7}]
-    out = _assert_contract(planner.plan, 2, 1, deps, rels, advs, exps)
-    assert out == [("d1", "crane", "liba", "1.2-1")]
-
-
-def test_no_fixable_blocks_proactive_and_piggyback():
-    """When no advisory has a bounded fix, never proactively upgrade unexposed stale packages."""
-    k1, k2 = versions.parse("heron", "1.0"), versions.parse("heron", "2.0")
-    deps = {
-        "d1": {"criticality": 5, "windows": [0], "frozen": False, "packages": {("heron", "liba"): k1}},
-    }
-    rels = {("heron", "liba"): [(k1, "1.0"), (k2, "2.0")]}
-    advs = {
-        "A1": {"ecosystem": "heron", "package": "libb", "ranges": [(k1, None)],
-               "severity": 90, "likelihood": 500, "published_day": 0, "exploited_day": None},
-    }
-    out = _assert_contract(planner.plan, 0, 10, deps, rels, advs, [])
-    assert out == []
-
-
-def test_rule4_severity_zero_and_net_negative_closer():
-    k1, k2 = versions.parse("plain", "1.0.0"), versions.parse("plain", "2.0.0")
-    deps = {"d1": {"criticality": 1, "windows": [0], "frozen": False, "packages": {("plain", "liba"): k1}}}
-    rels = {("plain", "liba"): [(k1, "1.0.0"), (k2, "2.0.0")]}
-    advs = {
-        "A1": {"ecosystem": "plain", "package": "liba", "ranges": [(k1, k2)], "severity": 0,
-               "likelihood": 0, "published_day": 0, "exploited_day": None},
-        "A2": {"ecosystem": "plain", "package": "liba", "ranges": [(k2, None)], "severity": 100,
-               "likelihood": 1000, "published_day": 0, "exploited_day": 0},
-    }
-    exps = [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "liba", "opened_day": 0, "fix_by": 180}]
-    out = _assert_contract(planner.plan, 0, 1, deps, rels, advs, exps)
-    assert out == [("d1", "plain", "liba", "2.0.0")]
-
-
-def test_same_package_name_across_ecosystems():
-    kw1, kw2 = versions.parse("wren", "1.0.0"), versions.parse("wren", "2.0.0")
-    kc1, kc2 = versions.parse("crane", "1.0-1"), versions.parse("crane", "2.0-1")
-    deps = {
-        "d1": {"criticality": 5, "windows": [1], "frozen": False,
-               "packages": {("wren", "libz"): kw1, ("crane", "libz"): kc1}},
+        "d1": {
+            "criticality": 5, "windows": [0], "frozen": False, "freezes": [],
+            "packages": {ep_lib: k1, ep_cli: k1},  # cli 1.0.0 is yanked!
+            "requirements": {ep_cli: req_lt2},
+        },
     }
     rels = {
-        ("wren", "libz"): [(kw1, "1.0.0"), (kw2, "2.0.0")],
-        ("crane", "libz"): [(kc1, "1.0-1"), (kc2, "2.0-1")],
+        ep_lib: [(k1, "1.0.0", []), (k2, "2.0.0", [])],
+        ep_cli: [(k2, "2.0.0", [(ep_lib, (k2, None))])],  # k1 yanked, absent from releases!
     }
     advs = {
-        "A1": {"ecosystem": "wren", "package": "libz", "ranges": [(kw1, kw2)],
+        "A1": {"ecosystem": "plain", "package": "liba", "ranges": [(k1, k2)],
+               "severity": 90, "likelihood": 800, "published_day": 0, "exploited_day": None},
+    }
+    exps = [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "liba",
+             "opened_day": 0, "fix_by": 7, "via": ["cli"]}]
+    # With 1 slot, upgrading liba alone would break yanked cli 1.0.0 -> must return []
+    assert _assert_contract(planner.plan, 0, 1, deps, rels, advs, exps) == []
+    # With 2 slots, upgrades both liba and cli together
+    out = _assert_contract(planner.plan, 0, 2, deps, rels, advs, exps)
+    assert set(out) == {("d1", "plain", "liba", "2.0.0"), ("d1", "plain", "cli", "2.0.0")}
+
+
+def test_preexisting_broken_unmoved_and_missing_dep():
+    """Unmoved broken requirement is ignored; target requiring a missing package is rejected."""
+    k1, k2, k3 = (versions.parse("heron", v) for v in ("1.0", "2.0", "3.0"))
+    ep_a = ("heron", "a")
+    ep_b = ("heron", "b")
+    ep_c = ("heron", "c")
+    ep_missing = ("heron", "missing")
+
+    deps = {
+        "d1": {
+            "criticality": 4, "windows": [1], "frozen": False, "freezes": [],
+            # b requires c >= 2.0, which is ALREADY broken, but neither b nor c moves!
+            "packages": {ep_a: k1, ep_b: k1, ep_c: k1},
+            "requirements": {ep_b: [(ep_c, (k2, None))]},
+        },
+    }
+    rels = {
+        ep_a: [(k1, "1.0", []), (k2, "2.0", []), (k3, "3.0", [(ep_missing, (k1, None))])],
+        ep_b: [(k1, "1.0", [(ep_c, (k2, None))])],
+        ep_c: [(k1, "1.0", [])],
+    }
+    advs = {
+        "A1": {"ecosystem": "heron", "package": "a", "ranges": [(k1, k2)],
+               "severity": 80, "likelihood": 300, "published_day": 0, "exploited_day": None},
+    }
+    exps = [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "heron", "package": "a",
+             "opened_day": 0, "fix_by": 30, "via": ["a"]}]
+    # Must pick a -> 2.0 (3.0 requires missing package) and ignore unmoved b->c
+    out = _assert_contract(planner.plan, 1, 2, deps, rels, advs, exps)
+    assert out == [("d1", "heron", "a", "2.0")]
+
+
+def test_cyclic_requirements_and_deep_chain():
+    """Cyclic requirements A <-> B and 4-package chain resolve cleanly without looping."""
+    k1, k2 = (versions.parse("crane", v) for v in ("1.0-1", "2.0-1"))
+    ea, eb = ("crane", "a"), ("crane", "b")
+    deps = {
+        "d1": {
+            "criticality": 5, "windows": [2], "frozen": False, "freezes": [],
+            "packages": {ea: k1, eb: k1},
+            "requirements": {ea: [(eb, (None, k2))], eb: [(ea, (None, k2))]},
+        },
+    }
+    rels = {
+        ea: [(k1, "1.0-1", [(eb, (None, k2))]), (k2, "2.0-1", [(eb, (k2, None))])],
+        eb: [(k1, "1.0-1", [(ea, (None, k2))]), (k2, "2.0-1", [(ea, (k2, None))])],
+    }
+    advs = {
+        "A1": {"ecosystem": "crane", "package": "a", "ranges": [(k1, k2)],
                "severity": 90, "likelihood": 500, "published_day": 0, "exploited_day": None},
-        "A2": {"ecosystem": "crane", "package": "libz", "ranges": [(kc1, kc2)],
+    }
+    exps = [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "crane", "package": "a",
+             "opened_day": 0, "fix_by": 7, "via": []}]
+    out = _assert_contract(planner.plan, 2, 2, deps, rels, advs, exps)
+    assert set(out) == {("d1", "crane", "a", "2.0-1"), ("d1", "crane", "b", "2.0-1")}
+
+
+def test_freeze_lookahead_prioritization():
+    """Deployment about to enter a 7-day freeze is prioritized over an identical unfrozen peer."""
+    k1, k2 = versions.parse("plain", "1.0.0"), versions.parse("plain", "2.0.0")
+    ep = ("plain", "liba")
+    deps = {
+        "d_free": {
+            "criticality": 4, "windows": [0, 1, 2, 3, 4, 5, 6], "frozen": False, "freezes": [],
+            "packages": {ep: k1}, "requirements": {},
+        },
+        "d_about_to_freeze": {
+            "criticality": 4, "windows": [0, 1, 2, 3, 4, 5, 6], "frozen": False, "freezes": [(1, 7)],
+            "packages": {ep: k1}, "requirements": {},
+        },
+    }
+    rels = {ep: [(k1, "1.0.0", []), (k2, "2.0.0", [])]}
+    advs = {
+        "A1": {"ecosystem": "plain", "package": "liba", "ranges": [(k1, k2)],
                "severity": 80, "likelihood": 400, "published_day": 0, "exploited_day": None},
     }
     exps = [
-        {"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "wren", "package": "libz", "opened_day": 0, "fix_by": 7},
-        {"deployment_id": "d1", "advisory_id": "A2", "ecosystem": "crane", "package": "libz", "opened_day": 0, "fix_by": 30},
+        {"deployment_id": "d_free", "advisory_id": "A1", "ecosystem": "plain", "package": "liba",
+         "opened_day": 0, "fix_by": 30, "via": ["liba"]},
+        {"deployment_id": "d_about_to_freeze", "advisory_id": "A1", "ecosystem": "plain", "package": "liba",
+         "opened_day": 0, "fix_by": 30, "via": ["liba"]},
     ]
-    out = _assert_contract(planner.plan, 1, 2, deps, rels, advs, exps)
-    assert set(out) == {("d1", "wren", "libz", "2.0.0"), ("d1", "crane", "libz", "2.0-1")}
+    out = _assert_contract(planner.plan, 0, 1, deps, rels, advs, exps)
+    assert out == [("d_about_to_freeze", "plain", "liba", "2.0.0")]
 
 
-def test_huge_integer_days():
+def test_huge_days_and_rule4_negative_closer():
     for big_day in (10**12, 10**500):
         dow = big_day % 7
         k1, k2 = versions.parse("heron", "1.0"), versions.parse("heron", "1.2")
-        deps = {"d1": {"criticality": 5, "windows": [dow], "frozen": False, "packages": {("heron", "liba"): k1}}}
-        rels = {("heron", "liba"): [(k1, "1.0"), (k2, "1.2")]}
+        ep = ("heron", "liba")
+        deps = {"d1": {"criticality": 5, "windows": [dow], "frozen": False, "freezes": [],
+                       "packages": {ep: k1}, "requirements": {}}}
+        rels = {ep: [(k1, "1.0", []), (k2, "1.2", [])]}
         advs = {
-            "A1": {"ecosystem": "heron", "package": "liba", "ranges": [(k1, k2)], "severity": 92,
-                   "likelihood": 800, "published_day": 0, "exploited_day": None},
+            "A1": {"ecosystem": "heron", "package": "liba", "ranges": [(k1, k2)], "severity": 0,
+                   "likelihood": 0, "published_day": 0, "exploited_day": None},
+            "A2": {"ecosystem": "heron", "package": "liba", "ranges": [(k2, None)], "severity": 100,
+                   "likelihood": 1000, "published_day": 0, "exploited_day": 0},
         }
         exps = [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "heron", "package": "liba",
-                 "opened_day": 0, "fix_by": 7}]
-        out = _assert_contract(planner.plan, big_day, 5, deps, rels, advs, exps)
+                 "opened_day": 0, "fix_by": 180, "via": ["liba"]}]
+        out = _assert_contract(planner.plan, big_day, 1, deps, rels, advs, exps)
         assert out == [("d1", "heron", "liba", "1.2")]
 
 
-def _make_eco_vers(eco: str, count: int) -> list[tuple[tuple, str]]:
-    if eco == "plain":
-        texts = [f"1.{i // 100}.{i % 100}" for i in range(count)]
-    elif eco == "wren":
-        texts = [f"1.{i // 100}.{i % 100}+b{i % 5}" for i in range(count)]
-    elif eco == "heron":
-        texts = [f"1.{i // 100}.{i % 100}" for i in range(count)]
-    else:
-        texts = [f"1.{i // 100}-{i % 100 + 1}" for i in range(count)]
-    rows = [(versions.parse(eco, t), t) for t in texts]
-    rows.sort(key=lambda x: x[0])
-    return rows
+def test_permutation_invariance_with_dependencies():
+    rng = random.Random(2026)
+    k1, k2, k3 = (versions.parse("wren", v) for v in ("1.0.0", "1.1.0", "2.0.0"))
+    el, ea, ew = ("wren", "lib"), ("wren", "api"), ("wren", "wrk")
+    rels = {
+        el: [(k1, "1.0.0", []), (k2, "1.1.0", []), (k3, "2.0.0", [])],
+        ea: [(k1, "1.0.0", [(el, (None, k2))]), (k2, "1.1.0", [(el, (k2, None))])],
+        ew: [(k1, "1.0.0", [(el, (None, k2))]), (k2, "1.1.0", [(el, (k2, k3))])],
+    }
+    deps = {
+        f"d{i:02}": {
+            "criticality": (i % 5) + 1, "windows": [i % 7, (i + 3) % 7], "frozen": False,
+            "freezes": [(10, 12)] if i % 4 == 0 else [],
+            "packages": {el: k1, ea: k1, ew: k1},
+            "requirements": {ea: [(el, (None, k2))], ew: [(el, (None, k2))]},
+        }
+        for i in range(20)
+    }
+    advs = {
+        "A1": {"ecosystem": "wren", "package": "lib", "ranges": [(None, k2)],
+               "severity": 92, "likelihood": 850, "published_day": 1, "exploited_day": 5},
+    }
+    exps = [
+        {"deployment_id": did, "advisory_id": "A1", "ecosystem": "wren", "package": "lib",
+         "opened_day": 1, "fix_by": 8, "via": ["api", "wrk"]}
+        for did in deps
+    ]
+    ref = _assert_contract(planner.plan, 6, 4, deps, rels, advs, exps)
+    for _ in range(5):
+        d_keys = list(deps)
+        rng.shuffle(d_keys)
+        deps_s = {k: deps[k] for k in d_keys}
+        exps_s = list(exps)
+        rng.shuffle(exps_s)
+        out = _assert_contract(planner.plan, 6, 4, deps_s, rels, advs, exps_s)
+        assert out == ref, "output changed under input permutation!"
 
 
-def test_randomized_fuzz_and_permutation_invariance():
-    """Fuzz 60 multi-ecosystem snapshots (with freezes, yanked installed versions, crossing ranges)
-    and verify strict contract compliance + exact permutation invariance."""
-    rng = random.Random(202612172)
+def test_max_volume_dependency_latency():
+    """Max-volume 300 deps x 30 pkgs with 2-level dependency chains & 180k exposures stays << 500ms."""
     ecos = ("plain", "wren", "heron", "crane")
-    for trial in range(60):
-        day = rng.randint(0, 200)
-        slots = rng.choice([0, 1, 2, 4, 10, 50, 1000])
-        n_pkgs = rng.randint(2, 8)
-        eps = [(ecos[i % 4], f"p{i // 2}") for i in range(n_pkgs)]
-        all_rels = {}
-        active_rels = {}
-        for ep in eps:
-            full = _make_eco_vers(ep[0], rng.randint(1, 10))
-            all_rels[ep] = full
-            # Randomly yank up to 2 releases (keeping active_rels sorted)
-            active_rels[ep] = [row for row in full if rng.random() > 0.15]
-        deps = {}
-        for i in range(rng.randint(2, 16)):
-            did = f"d{i:02}"
-            w = sorted(rng.sample(range(7), rng.randint(1, 7)))
-            dpkgs = {}
-            for ep in eps:
-                if rng.random() < 0.65:
-                    # May install a yanked release!
-                    dpkgs[ep] = rng.choice(all_rels[ep])[0]
-            deps[did] = {
-                "criticality": rng.randint(1, 5),
-                "windows": w,
-                "frozen": rng.random() < 0.15,
-                "packages": dpkgs,
-            }
-        advs = {}
-        for i in range(rng.randint(0, 22)):
-            aid = f"A{i:02}"
-            ep = rng.choice(eps)
-            full = all_rels[ep]
-            ranges = []
-            for _ in range(rng.randint(1, 3)):
-                i0 = rng.randrange(len(full))
-                lo = None if rng.random() < 0.25 else full[i0][0]
-                if rng.random() < 0.25:
-                    hi = None
-                elif i0 + 1 < len(full):
-                    hi = full[rng.randrange(i0 + 1, len(full))][0]
-                else:
-                    hi = None
-                ranges.append((lo, hi))
-            pub = rng.randint(0, day)
-            exp = rng.randint(pub, day) if rng.random() < 0.25 else None
-            advs[aid] = {
-                "ecosystem": ep[0], "package": ep[1], "ranges": ranges,
-                "severity": rng.choice([0, 20, 55, 80, 95, 100]),
-                "likelihood": rng.choice([0, 100, 500, 1000]),
-                "published_day": pub, "exploited_day": exp,
-            }
-        exps = []
-        for did, dep in deps.items():
-            for ep, cur in dep["packages"].items():
-                for aid, adv in advs.items():
-                    if (adv["ecosystem"], adv["package"]) == ep and baseline_planner.contains(adv["ranges"], cur):
-                        opened = adv["published_day"]
-                        exps.append({
-                            "deployment_id": did, "advisory_id": aid,
-                            "ecosystem": ep[0], "package": ep[1],
-                            "opened_day": opened, "fix_by": planner._fix_by(opened, adv["severity"]),
-                        })
-        out_orig = _assert_contract(planner.plan, day, slots, deps, active_rels, advs, exps)
-        dep_keys = list(deps)
-        adv_keys = list(advs)
-        rng.shuffle(dep_keys)
-        rng.shuffle(adv_keys)
-        deps_shuf = {k: deps[k] for k in dep_keys}
-        advs_shuf = {k: advs[k] for k in adv_keys}
-        exps_shuf = list(exps)
-        rng.shuffle(exps_shuf)
-        out_shuf = planner.plan(day, slots, deps_shuf, active_rels, advs_shuf, exps_shuf)
-        assert out_shuf == out_orig, f"order-dependent plan on trial {trial}"
+    pkgs = [(ecos[i % 4], f"pkg-{i:02}") for i in range(30)]
+    rels = {}
+    for i, ep in enumerate(pkgs):
+        eco = ep[0]
+        vers = [f"1.{v // 10}.{v % 10}" if eco in ("plain", "wren") else (f"1.{v}" if eco == "heron" else f"1.{v}-1")
+                for v in range(30)]
+        ks = [versions.parse(eco, t) for t in vers]
+        rows = []
+        # Make every second package require an earlier package of the same ecosystem
+        dep_ep = pkgs[i - 4] if i >= 4 else None
+        for vi, (k, t) in enumerate(zip(ks, vers)):
+            reqs = []
+            if dep_ep is not None:
+                dep_ks = [r[0] for r in rels[dep_ep]]
+                hi = dep_ks[min(vi + 1, len(dep_ks) - 1)] if vi < len(ks) - 1 else None
+                reqs = [(dep_ep, (None, hi))]
+            rows.append((k, t, reqs))
+        rels[ep] = rows
 
-
-def test_adversarial_latency_grid():
-    """Verify crossing-range, 3,000-release, unavailable-gap, and 180k-exposure cases stay far below 1 s."""
-    cases = []
-    # Crossing ranges (plain & heron, same & distinct installed versions)
-    for eco in ("plain", "heron"):
-        for distinct in (False, True):
-            rels_list = _make_eco_vers(eco, 301)
-            ep = (eco, "libx")
-            rels = {ep: rels_list}
-            deps = {
-                f"d{i:03}": {"criticality": (i % 5) + 1, "windows": list(range(7)), "frozen": False,
-                             "packages": {ep: rels_list[i if distinct else 0][0]}}
-                for i in range(300)
-            }
-            advs = {}
-            for i in range(300):
-                k_lo, k_mid = rels_list[0][0], rels_list[i + 1][0]
-                advs[f"A{i:03}a"] = {"ecosystem": eco, "package": "libx", "ranges": [(k_lo, k_mid)],
-                                     "severity": 70 + (i % 25), "likelihood": 300, "published_day": 0, "exploited_day": None}
-                advs[f"A{i:03}b"] = {"ecosystem": eco, "package": "libx", "ranges": [(k_mid, None)],
-                                     "severity": 60 + (i % 30), "likelihood": 200, "published_day": 0, "exploited_day": None}
-            exps = [
-                {"deployment_id": did, "advisory_id": aid, "ecosystem": eco, "package": "libx", "opened_day": 0, "fix_by": 30}
-                for did, dep in deps.items()
-                for aid, adv in advs.items()
-                if baseline_planner.contains(adv["ranges"], dep["packages"][ep])
-            ]
-            cases.append((f"crossing_{eco}_{'dist' if distinct else 'same'}", 10, 50, deps, rels, advs, exps))
-
-    # 3,000 releases × 300 distinct installed × 600 10-range advisories
-    for eco in ("plain", "crane"):
-        rels_list = _make_eco_vers(eco, 3000)
-        ep = (eco, "biglib")
-        rels = {ep: rels_list}
-        deps = {
-            f"d{i:03}": {"criticality": (i % 5) + 1, "windows": list(range(7)), "frozen": False,
-                         "packages": {ep: rels_list[i * 5][0]}}
-            for i in range(300)
+    deps = {}
+    for i in range(300):
+        p_map = {ep: rels[ep][0][0] for ep in pkgs}
+        r_map = {ep: rels[ep][0][2] for ep in pkgs if rels[ep][0][2]}
+        deps[f"d{i:03}"] = {
+            "criticality": (i % 5) + 1, "windows": [0, 1, 2, 3, 4, 5, 6],
+            "frozen": False, "freezes": [], "packages": p_map, "requirements": r_map,
         }
-        advs = {
-            f"M{i:04}": {
-                "ecosystem": eco, "package": "biglib",
-                "ranges": [
-                    (rels_list[(i * 3 + r * 250) % 2900][0],
-                     rels_list[min(2999, ((i * 3 + r * 250) % 2900) + 120)][0])
-                    for r in range(10)
-                ],
-                "severity": 50 + (i % 50), "likelihood": 400, "published_day": 0, "exploited_day": None,
-            }
-            for i in range(600)
+    advs = {}
+    for i in range(600):
+        ep = pkgs[i % 30]
+        advs[f"A{i:04}"] = {
+            "ecosystem": ep[0], "package": ep[1],
+            "ranges": [(rels[ep][0][0], rels[ep][20][0])],
+            "severity": 80, "likelihood": 300, "published_day": 0, "exploited_day": None,
         }
-        exps = [
-            {"deployment_id": did, "advisory_id": aid, "ecosystem": eco, "package": "biglib", "opened_day": 0, "fix_by": 30}
-            for did, dep in deps.items()
-            for aid, adv in advs.items()
-            if baseline_planner.contains(adv["ranges"], dep["packages"][ep])
-        ]
-        cases.append((f"3000rel_{eco}_s1000", 10, 1000, deps, rels, advs, exps))
+    exps = [
+        {"deployment_id": did, "advisory_id": aid, "ecosystem": advs[aid]["ecosystem"],
+         "package": advs[aid]["package"], "opened_day": 0, "fix_by": 30, "via": []}
+        for did in deps for aid in advs
+    ]
+    t0 = time.perf_counter()
+    out = planner.plan(10, 1000, deps, rels, advs, exps)
+    ms = (time.perf_counter() - t0) * 1000.0
+    guarded = baseline_planner.guard(out, 10, 1000, deps, rels, advs, exps)
+    assert guarded == out, "guard modified max-volume plan!"
+    print(f"  [latency] max-volume 180k dep-chain: {ms:.1f} ms, upgrades={len(out)}, slots={rules.slot_cost(out)}")
+    assert ms < 500.0, f"too slow: {ms:.1f} ms"
 
-    # 180k mixed-ecosystem safe latest
-    pkgs = [(("plain", "wren", "heron", "crane")[i % 4], f"pkg-{i:02}") for i in range(30)]
-    rels_180k = {ep: _make_eco_vers(ep[0], 30) for ep in pkgs}
-    deps_180k = {
-        f"d{i:03}": {"criticality": (i % 5) + 1, "windows": list(range(7)), "frozen": False,
-                     "packages": {ep: rels_180k[ep][0][0] for ep in pkgs}}
+
+def test_unfixable_dep_traps_and_search_budget():
+    """300 deps x 20 pkgs where every newer release requires a missing pkg -> empty plan, <300ms, 0 budget hits."""
+    ecos = ("plain", "wren", "heron", "crane")
+    pkgs = [(ecos[i % 4], f"pkg-{i:02}") for i in range(20)]
+    rels = {}
+    for ep in pkgs:
+        eco = ep[0]
+        vers = [f"1.0.{v}" if eco in ("plain", "wren") else (f"1.{v}" if eco == "heron" else f"1.{v}-1")
+                for v in range(15)]
+        ks = [versions.parse(eco, t) for t in vers]
+        missing = (eco, "nonexistent-dep")
+        rels[ep] = [(ks[0], vers[0], [])] + [(k, t, [(missing, (ks[0], None))]) for k, t in zip(ks[1:], vers[1:])]
+    deps = {
+        f"d{i:03}": {
+            "criticality": (i % 5) + 1, "windows": [0, 1, 2, 3, 4, 5, 6],
+            "frozen": False, "freezes": [],
+            "packages": {ep: rels[ep][0][0] for ep in pkgs},
+            "requirements": {},
+        }
         for i in range(300)
     }
-    advs_180k = {
-        f"S{i:04}": {"ecosystem": pkgs[i % 30][0], "package": pkgs[i % 30][1],
-                     "ranges": [(rels_180k[pkgs[i % 30]][0][0], rels_180k[pkgs[i % 30]][20][0])],
-                     "severity": 80, "likelihood": 300, "published_day": 0, "exploited_day": None}
-        for i in range(600)
+    advs = {
+        f"A{i:03}": {
+            "ecosystem": pkgs[i % 20][0], "package": pkgs[i % 20][1],
+            "ranges": [(rels[pkgs[i % 20]][0][0], rels[pkgs[i % 20]][1][0])],
+            "severity": 90, "likelihood": 500, "published_day": 0, "exploited_day": None,
+        }
+        for i in range(200)
     }
-    exps_180k = [
-        {"deployment_id": did, "advisory_id": aid, "ecosystem": advs_180k[aid]["ecosystem"],
-         "package": advs_180k[aid]["package"], "opened_day": 0, "fix_by": 30}
-        for did in deps_180k for aid in advs_180k
+    exps = [
+        {"deployment_id": did, "advisory_id": aid, "ecosystem": advs[aid]["ecosystem"],
+         "package": advs[aid]["package"], "opened_day": 0, "fix_by": 7, "via": []}
+        for did in deps for aid in advs
     ]
-    cases.append(("180k_mixed_safe", 10, 1000, deps_180k, rels_180k, advs_180k, exps_180k))
-
-    worst_ms = 0.0
-    for name, day, sl, deps, rels, advs, exps in cases:
+    with rules.search_budget() as budget:
         t0 = time.perf_counter()
-        out = planner.plan(day, sl, deps, rels, advs, exps)
+        out = planner.plan(5, 500, deps, rels, advs, exps)
         ms = (time.perf_counter() - t0) * 1000.0
-        worst_ms = max(worst_ms, ms)
-        guarded = baseline_planner.guard(out, day, sl, deps, rels, advs, exps)
-        assert guarded == out, f"guard mismatch on {name}"
-        assert ms < 400.0, f"{name} took {ms:.1f}ms"
-        print(f"    {name:24s}: exps={len(exps):6d}, upgs={len(out):4d}, plan={ms:6.2f}ms")
-    print(f"  Adversarial grid worst plan: {worst_ms:.2f}ms")
+        assert out == [], f"expected empty plan on unfixable traps, got {len(out)}"
+        guarded = baseline_planner.guard(out, 5, 500, deps, rels, advs, exps)
+        assert guarded == out
+        assert budget.hits == 0, f"expected 0 budget hits, got {budget.hits}"
+    print(f"  [latency] unfixable 60k dep-traps: {ms:.1f} ms, budget_hits=0")
+    assert ms < 500.0, f"too slow: {ms:.1f} ms"
 
 
-def main() -> None:
+def test_crossing_ranges_3000_releases_with_deps():
+    """3000 releases with alternating crossing ranges + dependency edges stay fast & exact."""
+    ep_lib = ("wren", "huge-lib")
+    ep_cli = ("wren", "huge-cli")
+    vers_l = [f"1.{i // 100}.{i % 100}" for i in range(1500)]
+    vers_c = [f"1.{i // 100}.{i % 100}" for i in range(1500)]
+    kl = [versions.parse("wren", t) for t in vers_l]
+    kc = [versions.parse("wren", t) for t in vers_c]
+    rels = {
+        ep_lib: [(k, t, []) for k, t in zip(kl, vers_l)],
+        ep_cli: [(kc[0], vers_c[0], [(ep_lib, (None, kl[5]))])] + [
+            (kc[i], vers_c[i], [(ep_lib, (kl[5], None))]) for i in range(1, 1500)
+        ],
+    }
+    deps = {
+        f"d{i:03}": {
+            "criticality": (i % 5) + 1, "windows": [0, 1, 2, 3, 4, 5, 6],
+            "frozen": False, "freezes": [],
+            "packages": {ep_lib: kl[0], ep_cli: kc[0]},
+            "requirements": {ep_cli: [(ep_lib, (None, kl[5]))]},
+        }
+        for i in range(300)
+    }
+    advs = {
+        f"A{i:03}": {
+            "ecosystem": "wren", "package": "huge-lib",
+            "ranges": [(kl[0], kl[5])] if i == 0 else [(kl[i * 5], kl[i * 5 + 3])],
+            "severity": 50 + (i % 50), "likelihood": 200, "published_day": 0, "exploited_day": None,
+        }
+        for i in range(290)
+    }
+    exps = [
+        {"deployment_id": did, "advisory_id": "A000", "ecosystem": "wren", "package": "huge-lib",
+         "opened_day": 0, "fix_by": 30, "via": ["huge-cli"]}
+        for did in deps
+    ]
+    t0 = time.perf_counter()
+    out = planner.plan(3, 50, deps, rels, advs, exps)
+    ms = (time.perf_counter() - t0) * 1000.0
+    guarded = baseline_planner.guard(out, 3, 50, deps, rels, advs, exps)
+    assert guarded == out
+    assert rules.slot_cost(out) == 2
+    assert len(out) == 600
+    print(f"  [latency] 3000-rel crossing + dep: {ms:.1f} ms, upgrades={len(out)}, slots={rules.slot_cost(out)}")
+    assert ms < 500.0, f"too slow: {ms:.1f} ms"
+
+
+def main():
     tests = [
-        test_zero_slots_and_frozen,
-        test_slot_sharing_and_free_piggyback,
-        test_yanked_installed_and_yanked_target,
-        test_no_fixable_blocks_proactive_and_piggyback,
-        test_rule4_severity_zero_and_net_negative_closer,
-        test_same_package_name_across_ecosystems,
-        test_huge_integer_days,
-        test_randomized_fuzz_and_permutation_invariance,
-        test_adversarial_latency_grid,
+        test_spec_stage3_bundle_example,
+        test_yanked_running_release_with_requirements,
+        test_preexisting_broken_unmoved_and_missing_dep,
+        test_cyclic_requirements_and_deep_chain,
+        test_freeze_lookahead_prioritization,
+        test_huge_days_and_rule4_negative_closer,
+        test_permutation_invariance_with_dependencies,
+        test_max_volume_dependency_latency,
+        test_unfixable_dep_traps_and_search_budget,
+        test_crossing_ranges_3000_releases_with_deps,
     ]
     for fn in tests:
+        t0 = time.perf_counter()
         fn()
-        print(f"PASS {fn.__name__}")
-    print(f"All {len(tests)} Stage 2 planner contract & stress tests passed.")
+        print(f"PASS {fn.__name__} ({(time.perf_counter() - t0) * 1000:.1f} ms)")
+    print(f"\nALL {len(tests)}/{len(tests)} Stage 3 planner tests PASSED!")
 
 
 if __name__ == "__main__":
