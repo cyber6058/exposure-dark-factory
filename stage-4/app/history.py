@@ -22,6 +22,42 @@ def roots(running, requirements):
     return via
 
 
+class OpeningIndex(NamedTuple):
+    """prefix[i] covers openings on the first i distinct start dates.
+
+    Indexes are immutable so prior knowledge cuts can retain their masks.
+    A close removes bits from every later prefix. New openings always
+    belong to the last date, including during chronological correction.
+    """
+    dates: tuple = ()
+    prefix: tuple = (0,)
+
+    def change(self, day, added, removed=0):
+        dates, prefix = self
+        if removed:
+            keep = ~removed
+            starts, masks = [], [0]
+            for start, mask in zip(dates, prefix[1:]):
+                retained = mask & keep
+                if retained != masks[-1]:
+                    starts.append(start)
+                    masks.append(retained)
+            dates, prefix = tuple(starts), tuple(masks)
+        if added:
+            if dates and dates[-1] == day:
+                prefix = prefix[:-1] + (prefix[-1] | added,)
+            else:
+                dates += (day,)
+                prefix += (prefix[-1] | added,)
+        return OpeningIndex(dates, prefix)
+
+    def masks(self, day, deadlines):
+        late = 0
+        for delay, members in deadlines.items():
+            late |= members & self.prefix[bisect_left(self.dates, day - delay)]
+        return self.prefix[-1], late
+
+
 class Snapshot(NamedTuple):
     day: int
     criticality: int
@@ -31,6 +67,7 @@ class Snapshot(NamedTuple):
     via: dict
     opened: dict
     recorded_seq: int = 0
+    index: OpeningIndex = OpeningIndex()
 
 
 class Superseded(NamedTuple):
@@ -53,6 +90,7 @@ class History:
         self.prior = defaultdict(list)
         self.revisions = defaultdict(list)
         self.events = []
+        self.coverage_day = {}
         self.coverage = OrderedDict()
         self.flags = {}
         self.bits = {}
@@ -60,18 +98,22 @@ class History:
                      for d, dep in deployments.items()}
         self.pages = OrderedDict()
         self.summaries = OrderedDict()
-        self.origins = {}
         self.shared = OrderedDict()
 
+    def mask(self, members):
+        # Each advisory appears at most once in a membership delta.
+        return sum(map(self.bits.__getitem__, members))
+
     def newly_opened(self, members, day):
-        """Share the immutable opening map across identical fleet transitions."""
+        """Share the map and its index across identical fleet transitions."""
         if len(members) < 16:
-            return dict.fromkeys(members, day)
+            return dict.fromkeys(members, day), OpeningIndex().change(day, self.mask(members))
         key = day, frozenset(members)
         if key not in self.shared:
             if len(self.shared) >= 512:
                 self.shared.popitem(last=False)
-            self.shared[key] = MappingProxyType(dict.fromkeys(key[1], day))
+            origins = MappingProxyType(dict.fromkeys(key[1], day))
+            self.shared[key] = origins, OpeningIndex().change(day, self.mask(members))
         return self.shared[key]
 
     def boundary(self, known):
@@ -100,20 +142,21 @@ class History:
         rows = self.rows[did]
         last = rows[-1]
         origins = last.opened
+        index = last.index
         if opened or closed:
             if len(closed) == len(origins):
-                origins = self.newly_opened(opened, day)
+                origins, index = self.newly_opened(opened, day)
             else:
                 if (day != last.day or day < fleet.day or isinstance(origins, MappingProxyType)
-                        or id(origins) in self.origins
                         or (len(rows) > 1 and rows[-2].opened is origins)):
                     origins = origins.copy()
                 for aid in closed:
                     del origins[aid]
                 origins.update(dict.fromkeys(opened, day))
+                index = index.change(day, self.mask(opened), self.mask(closed))
         dep = fleet.deployments[did]
         row = Snapshot(day, dep["criticality"], dep["windows"], fleet.last_scans[did],
-                       fleet.scan_text[did], fleet.via[did], origins, fleet.seq)
+                       fleet.scan_text[did], fleet.via[did], origins, fleet.seq, index)
         if last.day == day:
             rows[-1] = row
         else:
@@ -127,7 +170,9 @@ class History:
             self.bits[aid] = 1 << len(self.bits)
         # A severity-only edit changes deadlines and weights, never membership.
         if not prior or prior[-1][1] != ranges:
-            self.events.append(((day, seq), (adv["ecosystem"], adv["package"]), aid, ranges))
+            pkg = adv["ecosystem"], adv["package"]
+            self.events.append(((day, seq), pkg, aid, ranges))
+            self.coverage_day[pkg] = day
         prior.append(((day, seq), ranges, adv["severity"]))
 
     def severity(self, aid, day):
@@ -168,8 +213,14 @@ class History:
         # for this deployment. With no subsequent feed changes, the normal
         # version delta is valid at the scan moment. Keep the old view above
         # for earlier knowledge cuts, then let the caller apply that delta.
-        if rows[-1].day <= day and (not self.events or self.events[-1][0][0] <= day):
-            return False
+        if rows[-1].day <= day:
+            if not self.events or self.events[-1][0][0] <= day:
+                return False
+            # A later feed change to an unrelated package cannot affect
+            # the version delta. Check packages removed by this scan too.
+            installed = fleet.deployments[did]["packages"]
+            if all(self.coverage_day.get(p, 0) <= day for p in installed.keys() | packages.keys()):
+                return False
         prefix = pos + int(old[0].day < day)
         # Settings don't arrive late. Preserve their end-of-day values, and
         # replay scan and feed moments in valid time, including same-day gaps.
@@ -186,6 +237,7 @@ class History:
             moments[event[0][0]].append(event)
         dates = {day, *moments, *(v.day for v in old[1:])}
         held = old[0].opened
+        index = old[0].index
         scanned = day
         replacement = []
         for date in sorted(dates):
@@ -201,8 +253,10 @@ class History:
                     via = roots(packages, edges)
                     members = self.affected_at(packages, at, fleet.by_package)
                     if members.isdisjoint(held):
-                        held = self.newly_opened(members, date)
+                        held, index = self.newly_opened(members, date)
                     elif members != held.keys():
+                        index = index.change(date, self.mask(members - held.keys()),
+                                             self.mask(held.keys() - members))
                         held = {a: held.get(a, date) for a in members}
                 elif item in packages:
                     covered = contains(ranges, packages[item])
@@ -212,12 +266,15 @@ class History:
                         held = dict(held)
                     if covered:
                         held.setdefault(aid, date)
+                        index = index.change(date, self.bits[aid])
                     else:
                         held.pop(aid, None)
+                        index = index.change(date, 0, self.bits[aid])
             if held == start.opened:
                 held = start.opened
+                index = start.index
             replacement.append(Snapshot(date, start.criticality, start.windows, scanned,
-                                        texts, via, held, fleet.seq))
+                                        texts, via, held, fleet.seq, index))
         rows[prefix:] = replacement
         fleet.deployments[did]["packages"] = packages
         fleet.scan_text[did] = texts
@@ -235,28 +292,3 @@ class History:
                 self.pages.popitem(last=False)
             self.pages[key] = index
         return self.pages[key].get(ecosystem, ())
-
-    def masks(self, opened, day, deadlines):
-        """Index exposure starts independently of feed and knowledge changes.
-
-        Bit i always identifies the same advisory. A prefix contains those
-        open advisories that started strictly before a given deadline cut.
-        """
-        identity = id(opened)
-        if identity not in self.origins:
-            buckets = {}
-            for aid, start in opened.items():
-                buckets[start] = buckets.get(start, 0) | self.bits[aid]
-            dates = sorted(buckets)
-            prefix = [0]
-            for start in dates:
-                prefix.append(prefix[-1] | buckets[start])
-            if len(self.origins) >= 1200:
-                self.origins.clear()
-            # Keep the mapping alive. update() copies it before writing.
-            self.origins[identity] = opened, dates, prefix
-        _, dates, prefix = self.origins[identity]
-        late = 0
-        for delay, members in deadlines.items():
-            late |= members & prefix[bisect_left(dates, day - delay)]
-        return prefix[-1], late

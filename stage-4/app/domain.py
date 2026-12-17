@@ -165,7 +165,7 @@ class Fleet:
                 view = self.history.snapshot(did, day, boundary)
                 if not view.opened:
                     continue
-                exposed, late = self.history.masks(view.opened, day, deadlines)
+                exposed, late = view.index.masks(day, deadlines)
                 count += len(view.opened)
                 exploited += (exposed & active).bit_count()
                 for aid in self.acceptances.get(did, ()):
