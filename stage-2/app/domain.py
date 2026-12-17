@@ -1,5 +1,5 @@
 """Fleet projection. All public operations run under the journal's writer lock."""
-from bisect import insort
+from bisect import bisect_right, insort
 from collections import defaultdict
 
 from . import planner
@@ -49,6 +49,7 @@ class Fleet:
         self.fixable = {}
         self.package_fixes = defaultdict(dict)
         self.open = {did: {} for did in self.owners}
+        self.pages = {}
         self.planned = set()
         self._summary = None
 
@@ -67,17 +68,25 @@ class Fleet:
     def advisory(self, aid):
         return {"advisory": dict(self.advisories[aid], advisory_id=aid, ranges=self.range_text[aid])}
 
+    def _ordered(self, did, ecosystem=None):
+        """Index membership only. Version, overdue and exploit status stay live."""
+        if did not in self.pages:
+            opened = self.open[did]
+            index = {None: sorted(opened)}
+            for aid in index[None]:
+                index.setdefault(opened[aid]["ecosystem"], []).append(aid)
+            self.pages[did] = index
+        return self.pages[did].get(ecosystem, ())
+
     def exposures(self, team, did_filter, limit, cursor, ecosystem=None):
         result = []
         for did in ([did_filter] if did_filter else self.sorted_ids):
             if did < cursor[0] or (team is not None and self.owners[did] != team):
                 continue
             opened = self.open[did]
-            for aid in sorted(opened):
-                if aid <= cursor[1] and did == cursor[0]:
-                    continue
-                if ecosystem and opened[aid]["ecosystem"] != ecosystem:
-                    continue
+            ordered = self._ordered(did, ecosystem)
+            start = bisect_right(ordered, cursor[1]) if did == cursor[0] else 0
+            for aid in ordered[start:]:
                 if len(result) == limit:
                     return {"exposures": result, "has_more": True}
                 adv, exp = self.advisories[aid], opened[aid]
@@ -104,6 +113,7 @@ class Fleet:
         return self._summary
 
     def _open(self, did, aid, day):
+        self.pages.pop(did, None)
         deadline = day + grace(self.advisories[aid]["severity"])
         self.open[did][aid] = dict(deployment_id=did, advisory_id=aid, opened_day=day,
                                    ecosystem=self.advisories[aid]["ecosystem"],
@@ -130,6 +140,7 @@ class Fleet:
             before = self._affected(pkg, previous.get(pkg))
             after = self._affected(pkg, new.get(pkg))
             for aid in before - after:
+                self.pages.pop(did, None)
                 del self.open[did][aid]
             for aid in after - before:
                 self._open(did, aid, body["day"])
@@ -219,7 +230,7 @@ class Fleet:
                 for pkg, current in dep["packages"].items()):
             return []
         exposures = [self.open[did][aid] for did in self.sorted_ids
-                     for aid in sorted(self.open[did])]
+                     for aid in self._ordered(did)]
         args = day, slots, self.deployments, self.releases, self.advisories, exposures
         return [dict(deployment_id=did, ecosystem=eco, package=pkg, version=text)
                 for did, eco, pkg, text in guard(planner.plan(*args), *args)]
