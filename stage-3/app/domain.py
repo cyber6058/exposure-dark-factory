@@ -6,7 +6,7 @@ from . import planner
 from .baseline_planner import contains, last_fix, guard, eligible
 from .validation import Fault, check, bounds
 from .history import History, roots
-from .rules import broken, closing_set
+from .rules import broken, closing_set, search_budget
 from .versions import parse
 
 
@@ -318,8 +318,11 @@ class Fleet:
         exposures = [self.open[did][aid] for did in self.sorted_ids
                      for aid in self._ordered(did)]
         args = day, slots, self.deployments, self.releases, self.advisories, exposures
-        return [self._pack(did, (eco, pkg), text)
-                for did, eco, pkg, text in guard(planner.plan(*args), *args)]
+        with search_budget() as budget:
+            proposed = planner.plan(*args)
+            budget.required = True
+            checked = guard(proposed, *args)
+        return [self._pack(did, (eco, pkg), text) for did, eco, pkg, text in checked]
 
     def _release(self, body, yank):
         pkg = identity(body)

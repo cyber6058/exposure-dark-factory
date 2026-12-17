@@ -4,7 +4,7 @@ import random
 import unittest
 
 from app.baseline_planner import plan, guard
-from app.rules import broken, closing_set
+from app.rules import broken, closing_set, search_budget, survivors
 
 
 class TestRules(unittest.TestCase):
@@ -48,3 +48,21 @@ class TestRules(unittest.TestCase):
         self.assertEqual(result, guard(result, 0, 3, *args))
         self.assertEqual(guard([("x","wren","a","3")], 0, 2, *args), [])
         self.assertEqual(len(guard([], 0, 4, *args)), 6)
+
+    def test_elimination_and_budget(self):
+        pkgs = [("plain", str(i)) for i in range(31)]
+        running = dict.fromkeys(pkgs[:-1], 0)
+        releases = {p: [(v, str(v), []) for v in range(1, 5)] for p in running}
+        needs = {(p, v): [(pkgs[i+1], (v, v+2))]
+                 for i, p in enumerate(running) for v in range(1, 5)}
+        self.assertTrue(all(v == [0] for v in survivors(running, set(), needs, releases).values()))
+        with search_budget() as budget:
+            budget.remaining = 0
+            args = running, set(), {}, releases, pkgs[0], [1], 1
+            with self.assertLogs(level="WARNING"):
+                self.assertEqual(closing_set(*args), {pkgs[0]: 1})
+            self.assertEqual(budget.hits, 1)
+            self.assertIsNone(closing_set(*args))
+            budget.required = True
+            self.assertEqual(closing_set(*args), {pkgs[0]: 1})
+            self.assertEqual(budget.hits, 1)

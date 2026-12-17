@@ -1,6 +1,67 @@
 """Exact simultaneous upgrade checks on parsed ecosystem version keys."""
 from bisect import bisect_left
+from contextlib import contextmanager
+from contextvars import ContextVar
+import logging
+from time import thread_time_ns
+
 from .versions import parse
+
+
+_budget = ContextVar("search_budget", default=None)
+
+
+class SearchBudget:
+    """Total CPU spent by rule 4 in a plan request, including its guard."""
+    def __init__(self):
+        self.remaining = 300_000_000
+        self.hits = 0
+        self.required = False
+        self.cache = {}
+
+
+@contextmanager
+def search_budget():
+    budget = SearchBudget()
+    token = _budget.set(budget)
+    try:
+        yield budget
+    finally:
+        _budget.reset(token)
+
+
+def survivors(running, moved, needs, releases):
+    """Remove impossible moves to a fixed point before any branching.
+
+    The current installation remains an option even if it already has a
+    broken edge elsewhere. Only candidates that move must meet every edge.
+    """
+    possible = {p: [v] + ([] if p in moved else
+                          [k for k, _, _ in releases.get(p, ()) if k > v])
+                for p, v in running.items()}
+
+    def supported(dep, lo, hi):
+        values = possible.get(dep)
+        if not values:
+            return False
+        i = 0 if lo is None else bisect_left(values, lo)
+        return i < len(values) and (hi is None or values[i] < hi)
+
+    changed = True
+    while changed:
+        changed = False
+        for p, values in possible.items():
+            if len(values) == 1:
+                continue
+            keep = [values[0]]
+            for v in values[1:]:
+                edges = needs(p, v) if callable(needs) else needs.get((p, v), ())
+                if not edges or all(supported(q, lo, hi) for q, (lo, hi) in edges):
+                    keep.append(v)
+            if len(keep) != len(values):
+                possible[p] = keep
+                changed = True
+    return possible
 
 
 def holds(key, bounds):
@@ -53,6 +114,31 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
     """
     if key in moved or key not in running or remaining < 0:
         return None
+    budget = _budget.get()
+    if budget and budget.hits and not budget.required:
+        # Optional planning stops here. The service guard independently
+        # completes the proposal and must still prove rule 4.
+        return None
+    start = thread_time_ns()
+    try:
+        stamp = (tuple(running.items()), frozenset(moved))
+        choices = budget.cache.get(stamp) if budget else None
+        if choices is None:
+            choices = survivors(running, moved, needs, releases)
+            if budget and len(budget.cache) < 600:
+                budget.cache[stamp] = choices
+        if len(choices[key]) <= 1:
+            return None
+        return _search(running, moved, needs, choices, key, targets, remaining, paid, fewest)
+    finally:
+        if budget:
+            budget.remaining -= thread_time_ns() - start
+            if budget.remaining <= 0 and not budget.hits:
+                budget.hits = 1
+                logging.warning("rule4_budget_hit=1")
+
+
+def _search(running, moved, needs, choices, key, targets, remaining, paid, fewest):
     fixed = set(moved)
     state = dict(running)
     choice = {}
@@ -70,8 +156,7 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
         for p, current in running.items():
             if p in moved:
                 continue
-            versions = [current]
-            versions.extend(v for v, _, _ in releases.get(p, ()) if v > current)
+            versions = choices[p]
             domains[p] = versions
             for i, v in enumerate(versions):
                 for q, bounds in edges(p, v):
@@ -142,8 +227,8 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
             repair = dep if dep not in fixed else owner
             if (repair in running and repair not in fixed
                     and (visits < 16 or not redundant(left))):
-                for target, _, _ in releases.get(repair, ()):
-                    if target <= running[repair] or (repair == dep and not holds(target, bounds)):
+                for target in choices[repair][1:]:
+                    if repair == dep and not holds(target, bounds):
                         continue
                     if visit(repair, target, left):
                         stop = True
@@ -153,8 +238,12 @@ def closing_set(running, moved, needs, releases, key, targets, remaining, paid=(
         fixed.remove(pkg)
         return stop
 
-    available = {v for v, _, _ in releases.get(key, ()) if v > running[key]}
-    for target in targets:
-        if target in available and visit(key, target, remaining):
-            break
-    return best
+    available = set(choices[key][1:])
+    try:
+        for target in targets:
+            if target in available and visit(key, target, remaining):
+                break
+        return best
+    finally:
+        # Break the recursive closure's self-reference at request time.
+        visit = None
