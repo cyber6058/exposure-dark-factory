@@ -11,7 +11,11 @@ from .domain import Fleet, conflict, identity
 from .versions import parse
 from .validation import Fault, check
 
-FORMAT = "exposure-2"
+FORMAT = "exposure-3"
+PREVIOUS = "exposure-2"
+# This boundary is a separate journal row. Replay derives the floor from
+# successful requests in the immutable prefix, never a caller-supplied day.
+MIGRATION = {b"@exposure-2": PREVIOUS, b"@exposure-1": "exposure-1"}
 LEGACY = "exposure-1"
 EMPTY = dict(teams=[], deployments=[], feed_token=None, scanner_token=None, ops_token=None)
 
@@ -76,11 +80,13 @@ class SavedReply:
             return self.cached
 
 
-def execute(fleet, action, target, body, team, recorded_plan=None, legacy=False, scan=None):
+def execute(fleet, action, target, body, team, recorded_plan=None, legacy=False, scan=None, previous=False):
     """Use the same domain transitions and response bytes for live and imported requests."""
     try:
         status, answer = fleet.apply(action, target, body, team=team,
                                      recorded_plan=recorded_plan, legacy=legacy, scan=scan)
+        if (legacy or previous) and "release" in answer:
+            answer["release"].pop("requires")
         if legacy:
             # Regenerate the original wire shape, never rewrite saved retry bytes.
             for name in ("advisory", "release"):
@@ -101,6 +107,7 @@ class Projection:
             self.fleet.callers.clear()
         self.keys = {}
         self.native = False
+        self.migrated = False
         self.entries = []
         self.entry_ids = {}
         self.scans = []
@@ -162,6 +169,13 @@ class Projection:
         return status, response
 
     def restore(self, record, validate, source=FORMAT):
+        if record in MIGRATION:
+            check(not self.migrated)
+            self.migrated = True
+            if MIGRATION[record] == PREVIOUS:
+                self.fleet.history.floor = self.fleet.day
+            self.append(record)
+            return
         metadata, raw, response = record.split(b"\t")
         header = json.loads(metadata)
         check(type(header) is list)
@@ -171,11 +185,11 @@ class Projection:
             check(header[-1] in ("scan", "items"))
             role, key, path, status, team = header[:5]
         if legacy:
-            check(not self.native)
+            check(not self.native and not self.migrated and (not validate or source != FORMAT))
             role, key, path, status = header
             team = None
         else:
-            check(source == FORMAT)
+            check(source != LEGACY)
             self.native = True
             if not compact_scan:
                 role, key, path, status, team = header
@@ -206,14 +220,14 @@ class Projection:
             if compact_scan:
                 check(action == "scans")
             else:
-                validation.mutation(action, body, legacy)
+                validation.mutation(action, body, legacy, source == PREVIOUS)
             check(status in (200, 201, 404, 409))
             recorded_plan = None
             if action == "plans":
                 recorded_plan = json.loads(response)
                 check(type(recorded_plan) is dict)
             check((status, response) == execute(
-                self.fleet, action, target, body, team, recorded_plan, legacy, scan))
+                self.fleet, action, target, body, team, recorded_plan, legacy, scan, source == PREVIOUS))
         elif status < 400:
             # On startup these are already committed, validated rows. Skip
             # generating historical plans and responses during crash recovery.
@@ -227,7 +241,7 @@ class Projection:
 
 def unpack(document):
     validation.fields(document, "format digest journal")
-    check(document["format"] in (FORMAT, LEGACY) and type(document["journal"]) is str)
+    check(document["format"] in (FORMAT, PREVIOUS, LEGACY) and type(document["journal"]) is str)
     try:
         data = base64.b64decode(document["journal"], validate=True)
         check(base64.b64encode(data).decode("ascii") == document["journal"])
@@ -247,8 +261,17 @@ def unpack(document):
         if initial != EMPTY:
             validation.reset(initial)
         projection = Projection(initial)
+        source = document["format"]
+        if source != FORMAT:
+            records.append(b"@" + source.encode("ascii"))
+        boundaries = [row for row in records if row in MIGRATION]
+        check(len(boundaries) <= 1)
+        if boundaries:
+            source = MIGRATION[boundaries[0]]
         for i in range(1, len(records)):
-            projection.restore(records[i], validate=True, source=document["format"])
+            projection.restore(records[i], validate=True, source=source)
+            if records[i] in MIGRATION:
+                source = FORMAT
         return projection, records
     except (ValueError, TypeError, IndexError, KeyError, RecursionError, zlib.error, Fault):
         raise Fault() from None

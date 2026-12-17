@@ -99,7 +99,15 @@ def reset(body):
         windows(dep["windows"])
 
 
-def mutation(action, body, legacy=False):
+def bounds(eco, interval):
+    fields(interval, "introduced fixed")
+    lo, hi = (version(eco, v) if v is not None else None
+              for v in (interval["introduced"], interval["fixed"]))
+    check(lo is None or hi is None or lo < hi)
+    return lo, hi
+
+
+def mutation(action, body, legacy=False, previous=False):
     optional = "" if legacy else "ecosystem"
     check(not legacy or action not in ("freezes", "yanks"))
     check(type(body) is dict)
@@ -113,9 +121,21 @@ def mutation(action, body, legacy=False):
         else:
             matches(ID, body["team_id"])
     elif action in ("releases", "yanks"):
+        if action == "releases" and not (legacy or previous):
+            optional += " requires"
         fields(body, "package version day", optional)
-        eco, _ = package(body)
+        eco, name = package(body)
         version(eco, body["version"])
+        if "requires" in body:
+            edges = body["requires"]
+            check(type(edges) is list and len(edges) <= 10)
+            seen = {name}
+            for edge in edges:
+                fields(edge, "package range")
+                matches(PACKAGE, edge["package"])
+                check(edge["package"] not in seen)
+                seen.add(edge["package"])
+                bounds(eco, edge["range"])
     elif action == "freezes":
         fields(body, "deployment_id day from until")
         matches(ID, body["deployment_id"])
@@ -130,10 +150,7 @@ def mutation(action, body, legacy=False):
         ranges = body["ranges"]
         check(type(ranges) is list and 1 <= len(ranges) <= 10)
         for interval in ranges:
-            fields(interval, "introduced fixed")
-            lo, hi = (version(eco, v) if v is not None else None
-                      for v in (interval["introduced"], interval["fixed"]))
-            check(lo is None or hi is None or lo < hi)
+            bounds(eco, interval)
     elif action == "exploited":
         fields(body, "day")
     elif action == "scans":
@@ -158,6 +175,16 @@ def mutation(action, body, legacy=False):
         integer(body["slots"], 0, 1000)
     else:
         raise Fault()
+
+
+def as_of(query, fleet):
+    if "as_of" not in query:
+        return fleet.day
+    values = query["as_of"]
+    check(len(values) == 1 and re.fullmatch("[0-9]+", values[0]))
+    day = int(values[0])
+    integer(day, fleet.history.floor, fleet.day)
+    return day
 
 
 def page(query):

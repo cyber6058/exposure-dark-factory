@@ -4,7 +4,9 @@ from collections import defaultdict
 
 from . import planner
 from .baseline_planner import contains, last_fix, guard, eligible
-from .validation import Fault, check
+from .validation import Fault, check, bounds
+from .history import History, roots
+from .rules import broken, closing_set
 from .versions import parse
 
 
@@ -33,11 +35,14 @@ class Fleet:
         self.callers = {v: k for k, v in self.credentials.items()}
         self.used = set(self.callers)
         self.deployments = {x["deployment_id"]: dict(criticality=x["criticality"],
-                            windows=x["windows"], packages={}, freezes=[], frozen=False) for x in initial["deployments"]}
+                            windows=x["windows"], packages={}, requirements={}, freezes=[], frozen=False) for x in initial["deployments"]}
         self.owners = {x["deployment_id"]: x["team_id"] for x in initial["deployments"]}
         self.sorted_ids = sorted(self.owners)
         self.last_scans = dict.fromkeys(self.owners)
         self.scan_text = {did: {} for did in self.owners}
+        self.history = History(self.deployments)
+        self.via = {did: {} for did in self.owners}
+        self.needs = {}
         self.range_text = {}
         # Scans may name withdrawn releases. Only active targets go to the planner.
         self.catalog = defaultdict(dict)
@@ -55,21 +60,20 @@ class Fleet:
         self.open = {did: {} for did in self.owners}
         self.pages = {}
         self.planned = set()
-        self._summary = None
 
     def require_deployment(self, did, team):
         if did not in self.owners or (team is not None and self.owners[did] != team):
             missing()
 
-    def deployment(self, did, package_ref=None):
-        dep = self.deployments[did]
+    def deployment(self, did, package_ref=None, day=None):
+        view = self.history.snapshot(did, self.day if day is None else day)
         items = package_ref
         if items is None:
             items = [dict(ecosystem=e, package=p, version=v)
-                     for (e, p), v in sorted(self.scan_text[did].items())]
-        return {"deployment": dict(criticality=dep["criticality"], windows=dep["windows"],
+                     for (e, p), v in sorted(view.texts.items())]
+        return {"deployment": dict(criticality=view.criticality, windows=view.windows,
                                    deployment_id=did, team_id=self.owners[did],
-                                   last_scan_day=self.last_scans[did], packages=items)}
+                                   last_scan_day=view.last_scan_day, packages=items)}
 
     def advisory(self, aid):
         return {"advisory": dict(self.advisories[aid], advisory_id=aid, ranges=self.range_text[aid])}
@@ -84,39 +88,58 @@ class Fleet:
             self.pages[did] = index
         return self.pages[did].get(ecosystem, ())
 
-    def exposures(self, team, did_filter, limit, cursor, ecosystem=None):
+    def exposures(self, team, did_filter, limit, cursor, ecosystem=None, day=None):
+        if day is None:
+            day = self.day
         result = []
         for did in ([did_filter] if did_filter else self.sorted_ids):
             if did < cursor[0] or (team is not None and self.owners[did] != team):
                 continue
-            opened = self.open[did]
-            ordered = self._ordered(did, ecosystem)
+            view = self.history.snapshot(did, day)
+            ordered = self.history.ordered(did, view, ecosystem, self.advisories)
             start = bisect_right(ordered, cursor[1]) if did == cursor[0] else 0
             for aid in ordered[start:]:
                 if len(result) == limit:
                     return {"exposures": result, "has_more": True}
-                adv, exp = self.advisories[aid], opened[aid]
-                result.append(dict(exp, version=self.scan_text[did][identity(adv)],
-                                   exploited=adv["exploited_day"] is not None,
-                                   overdue=self.day > exp["fix_by"]))
+                adv = self.advisories[aid]
+                pkg = identity(adv)
+                opened = view.opened[aid]
+                due = opened + grace(adv["severity"])
+                active = adv["exploited_day"]
+                result.append(dict(deployment_id=did, advisory_id=aid, ecosystem=pkg[0],
+                                   package=pkg[1], version=view.texts[pkg], via=view.via[pkg],
+                                   opened_day=opened, fix_by=due, overdue=day > due,
+                                   exploited=active is not None and active <= day))
         return {"exposures": result, "has_more": False}
 
-    def summary(self):
-        if self._summary is None:
+    def summary(self, day=None):
+        if day is None:
+            day = self.day
+        summaries = self.history.summaries
+        if day not in summaries:
             count = overdue = exploited = risk = 0
-            for did, opened in self.open.items():
-                count += len(opened)
-                criticality = self.deployments[did]["criticality"]
-                for aid, exp in opened.items():
-                    adv = self.advisories[aid]
-                    late = self.day > exp["fix_by"]
-                    active = adv["exploited_day"] is not None
+            factors = {}
+            for aid, adv in self.advisories.items():
+                flag = adv["exploited_day"]
+                active = flag is not None and flag <= day
+                severity = adv["severity"]
+                factors[aid] = day - grace(severity), active, severity * (10 if active else 1)
+            for did in self.sorted_ids:
+                view = self.history.snapshot(did, day)
+                count += len(view.opened)
+                score = 0
+                for aid, opened in view.opened.items():
+                    cutoff, active, weight = factors[aid]
+                    late = opened < cutoff
                     overdue += late
                     exploited += active
-                    risk += criticality * adv["severity"] * (10 if active else 1) * (5 if late else 1)
-            self._summary = dict(day=self.day, open_exposures=count, overdue=overdue,
-                                 exploited_open=exploited, risk=risk)
-        return self._summary
+                    score += weight * (5 if late else 1)
+                risk += view.criticality * score
+            if len(summaries) >= 512:
+                summaries.popitem(last=False)
+            summaries[day] = dict(day=day, open_exposures=count, overdue=overdue,
+                                  exploited_open=exploited, risk=risk)
+        return summaries[day]
 
     def _open(self, did, aid, day):
         self.pages.pop(did, None)
@@ -146,17 +169,32 @@ class Fleet:
         for pkg in changed:
             if pkg in new and new[pkg] not in self.catalog.get(pkg, {}):
                 conflict("unknown_release")
+        opened, closed = [], []
         for pkg in changed:
             before = self._affected(pkg, previous.get(pkg))
             after = self._affected(pkg, new.get(pkg))
             for aid in before - after:
                 self.pages.pop(did, None)
                 del self.open[did][aid]
+                closed.append(aid)
             for aid in after - before:
                 self._open(did, aid, body["day"])
+                opened.append(aid)
         self.deployments[did]["packages"] = new
+        if changed:
+            self._graph(did)
         self.scan_text[did] = texts
         self.last_scans[did] = body["day"]
+        self.history.update(did, body["day"], self, opened, closed)
+
+    def _graph(self, did):
+        dep = self.deployments[did]
+        running = dep["packages"]
+        dep["requirements"] = {p: self.needs[p, key] for p, key in running.items()
+                               if (p, key) in self.needs}
+        self.via[did] = roots(running, dep["requirements"])
+        for exp in self.open[did].values():
+            exp["via"] = self.via[did][identity(exp)]
 
     def _publish(self, body):
         aid, pkg = body["advisory_id"], identity(body)
@@ -176,6 +214,8 @@ class Fleet:
         for did, dep in self.deployments.items():
             if pkg in dep["packages"] and contains(ranges, dep["packages"][pkg]):
                 self._open(did, aid, body["day"])
+                self.open[did][aid]["via"] = self.via[did][pkg]
+                self.history.update(did, body["day"], self, [aid])
 
     def _rotate(self, body):
         caller = body.get("role", "team"), body.get("team_id")
@@ -198,7 +238,7 @@ class Fleet:
             answers[current] = False
             if rows and rows[-1][0] > current and pkg in self.by_package:
                 if pkg not in self.fixable:
-                    versions = [key for key, _ in rows]
+                    versions = [key for key, _, _ in rows]
                     self.fixable[pkg] = {
                         aid: target for aid in self.by_package[pkg]
                         if (target := last_fix(versions, self.advisories[aid]["ranges"])) is not None
@@ -229,7 +269,7 @@ class Fleet:
         count = len(self.sorted_ids)
         allowed = [self.deployments[did]["packages"] if eligible(self.deployments[did], day)
                    else {} for did in self.sorted_ids]
-        used = [set() for _ in self.sorted_ids]
+        used = [{} for _ in self.sorted_ids]
         paid = set()
         for item in upgrades:
             if legacy:
@@ -241,16 +281,30 @@ class Fleet:
             release, dep = divmod(ref, count)
             pkg, target, _ = self.release_rows[release]
             check(release not in self.yanked and target > allowed[dep][pkg] and pkg not in used[dep])
-            used[dep].add(pkg)
+            used[dep][pkg] = target
             # Nonnegative release ordinals pay once per shared target. Plain
             # upgrades occupy their own disjoint namespace of negative IDs.
             paid.add(release if pkg[0] != "plain" else -1 - ref)
         check(len(paid) <= slots)
-        if len(paid) < slots:
+        remaining = slots - len(paid)
+        if self.needs:
+            shared = {self.release_rows[n][:2] for n in paid if n >= 0}
+            for packages, moves in zip(allowed, used):
+                if moves:
+                    check(not broken(packages | moves, moves, self.needs))
+        if remaining:
             for i, packages in enumerate(allowed):
-                if self.open[self.sorted_ids[i]]:
-                    for pkg, current in packages.items():
-                        check(pkg in used[i] or not self._has_fix(pkg, current))
+                if not self.open[self.sorted_ids[i]]:
+                    continue
+                for pkg, current in packages.items():
+                    if pkg in used[i] or not self._has_fix(pkg, current):
+                        continue
+                    check(self.needs)
+                    exposed = self._affected(pkg, current)
+                    targets = (key for key, _, _ in self.releases[pkg] if key > current
+                               and exposed - self._affected(pkg, key))
+                    check(not closing_set(packages | used[i], used[i], self.needs,
+                                          self.releases, pkg, targets, remaining, shared))
         return upgrades
 
     def _upgrades(self, day, slots):
@@ -275,7 +329,7 @@ class Fleet:
             number = self.release_number[pkg, text]
             if number in self.yanked:
                 conflict("already_yanked")
-            self.releases[pkg].remove((key, text))
+            self.releases[pkg].remove((key, text, self.needs.get((pkg, key), [])))
             self.yanked.add(number)
         else:
             if key in self.catalog[pkg]:
@@ -284,7 +338,16 @@ class Fleet:
             self.release_number[pkg, text] = len(self.release_rows)
             self.release_rows.append((pkg, key, text))
             self.catalog[pkg][key] = text
-            insort(self.releases[pkg], (key, text))
+            body = dict(body, requires=body.get("requires", []))
+            edges = [((pkg[0], edge["package"]), bounds(pkg[0], edge["range"]))
+                     for edge in body["requires"]]
+            if edges:
+                self.needs[pkg, key] = edges
+                for did, dep in self.deployments.items():
+                    if dep["packages"].get(pkg) == key:
+                        self._graph(did)
+                        self.history.update(did, body["day"], self)
+            insort(self.releases[pkg], (key, text, edges))
         self.fixable.pop(pkg, None)
         self.package_fixes.pop(pkg, None)
         return dict(body, ecosystem=pkg[0], version=text)
@@ -321,8 +384,9 @@ class Fleet:
                 self._scan(target, body, scan)
             else:
                 self.deployments[target].update({k: v for k, v in body.items() if k != "day"})
+                self.history.update(target, day, self)
             if not replay:
-                result = self.deployment(target, scan.index if scan else None)
+                result = self.deployment(target, scan.index if scan else None, day)
         elif action == "plans":
             if day in self.planned:
                 conflict("already_planned")
@@ -336,7 +400,6 @@ class Fleet:
             self.planned.add(day)
         else:
             raise Fault()
-        if self.day != day or action in ("scans", "changes", "exploited", "advisories"):
-            self._summary = None
+        self.history.summaries.pop(day, None)
         self.day = day
         return status, result

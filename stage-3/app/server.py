@@ -30,18 +30,18 @@ def protected(store, method, path, query, headers, raw):
         return store.write(caller, keys[0], path, action, target, body)
     if raw:
         validation.fields(decode(raw), "")
+    params = parse_qs(query, keep_blank_values=True)
     if action == "exposures":
-        params = parse_qs(query, keep_blank_values=True)
         did = params.get("deployment_id", [None])[0]
         if did is not None:
             fleet.require_deployment(did, team)
-        result = fleet.exposures(team, did, *validation.page(params))
+        result = fleet.exposures(team, did, *validation.page(params), day=validation.as_of(params, fleet))
     elif action == "deployment":
-        result = fleet.deployment(target)
+        result = fleet.deployment(target, day=validation.as_of(params, fleet))
     elif action == "advisory":
         result = fleet.advisory(target)
     else:
-        result = fleet.summary()
+        result = fleet.summary(validation.as_of(params, fleet))
     return 200, encode(result)
 
 
