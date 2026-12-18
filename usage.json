@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\Users\\huang\\project\\dark-factory",
+  "sessions": 5,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 1862,
+      "cache_write": 1454704,
+      "cache_read": 134823056,
+      "output": 265498,
+      "first": "2026-12-17T06:27:23.586Z",
+      "last": "2026-12-18T00:46:13.492Z",
+      "sessions": 3
+    },
+    "gpt-6.3-astra": {
+      "input": 3821884,
+      "cache_write": 0,
+      "cache_read": 373483161,
+      "output": 445757,
+      "first": "2026-12-17T06:30:13.570Z",
+      "last": "2026-12-18T00:46:24.177Z",
+      "sessions": 2
+    }
+  }
+}
